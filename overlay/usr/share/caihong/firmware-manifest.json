@@ -1,15 +1,182 @@
 {
-  "device": "oneplus,caihong",
-  "soc": "qcom,sm8650",
-  "note": "Proprietary device-extracted firmware is NEVER uploaded to GitHub. Missing items mark the cloud bundle DEV-INCOMPLETE.",
+  "target": "oneplus,caihong",
+  "dts_source": "Osilvfe/linux@bbe2bb2ede48c4a619e3646627f56f53b7117c5a:arch/arm64/boot/dts/qcom/sm8650-oneplus-caihong.dts",
   "items": [
-    {"name": "Adreno GPU zap/gmu", "path": "/lib/firmware/qcom/sm8650/a750_sqe.fw", "license": "Proprietary/Redistributable-Check", "default_missing_status": "MISSING"},
-    {"name": "ADSP DSP", "path": "/lib/firmware/qcom/sm8650/adsp.mbn", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
-    {"name": "CDSP DSP", "path": "/lib/firmware/qcom/sm8650/cdsp.mbn", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
-    {"name": "Wi-Fi (WCN7850)", "path": "/lib/firmware/ath12k/WCN7850/hw2.0/amss.bin", "license": "linux-firmware", "default_missing_status": "MISSING"},
-    {"name": "Bluetooth (WCN7850)", "path": "/lib/firmware/qca/hpnv21.bin", "license": "linux-firmware", "default_missing_status": "MISSING"},
-    {"name": "Touchscreen", "path": "/lib/firmware/goodix/gt9916_cfg.bin", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
-    {"name": "Iris Video Decoder", "path": "/lib/firmware/qcom/vpu/vpu33_p4.mbn", "license": "linux-firmware", "default_missing_status": "MISSING"},
-    {"name": "Audio UCM", "path": "/usr/share/alsa/ucm2/Qualcomm/sm8650/HiFi.conf", "license": "BSD/MIT", "default_missing_status": "MISSING"}
+    {
+      "id": "touch-novatek",
+      "component": "Touchscreen (Novatek NT36532E)",
+      "path": "novatek/DT-novatek-nt36532.bin",
+      "dts_node": "/soc@0/geniqup@ac0000/spi@a90000/touchscreen@0",
+      "dts_firmware_name": "novatek/DT-novatek-nt36532.bin",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Extract from user's authorized OPD2404 / caihong stock firmware; paired with nt36532e_ts",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "adsp-mbn",
+      "component": "Qualcomm ADSP Remoteproc Firmware",
+      "path": "qcom/sm8650/Oneplus/caihong/adsp.mbn",
+      "dts_node": "remoteproc_adsp",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/adsp.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Proprietary signed MBN from authorized OPD2404 firmware; check matching split segments if present",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "adsp-dtb",
+      "component": "Qualcomm ADSP Device Tree Blob",
+      "path": "qcom/sm8650/Oneplus/caihong/adsp_dtb.mbn",
+      "dts_node": "remoteproc_adsp",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/adsp_dtb.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Second string of remoteproc_adsp firmware-name; required alongside adsp.mbn",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "cdsp-mbn",
+      "component": "Qualcomm CDSP Remoteproc Firmware",
+      "path": "qcom/sm8650/Oneplus/caihong/cdsp.mbn",
+      "dts_node": "remoteproc_cdsp",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/cdsp.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Proprietary signed MBN from authorized OPD2404 firmware",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "cdsp-dtb",
+      "component": "Qualcomm CDSP Device Tree Blob",
+      "path": "qcom/sm8650/Oneplus/caihong/cdsp_dtb.mbn",
+      "dts_node": "remoteproc_cdsp",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/cdsp_dtb.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Second string of remoteproc_cdsp firmware-name; required alongside cdsp.mbn",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "iris-vpu",
+      "component": "Qualcomm Iris Video Codec Firmware (VPU33)",
+      "path": "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn",
+      "dts_node": "iris",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Signed VPU firmware for hardware video decode/encode on SM8650",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "gpu-zap",
+      "component": "Adreno 750 ZAP Shader (Board-Signed)",
+      "path": "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+      "dts_node": "gpu_zap_shader",
+      "dts_firmware_name": "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Board-signed ZAP shader; distinct from generic SQE and GMU firmware",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "gpu-sqe",
+      "component": "Adreno 750 SQE Microcode",
+      "path": "qcom/gen70900_sqe.fw",
+      "dts_node": "gpu (driver-requested)",
+      "dts_firmware_name": null,
+      "hardware_required": true,
+      "cloud_redistributable": true,
+      "origin_note": "Requested by msm/adreno driver from linux-firmware; distinct from gen70900_zap.mbn and gen70900_gmu.bin",
+      "default_missing_status": "MISSING"
+    },
+    {
+      "id": "gpu-gmu",
+      "component": "Adreno 750 GMU Firmware",
+      "path": "qcom/gen70900_gmu.bin",
+      "dts_node": "gpu (driver-requested)",
+      "dts_firmware_name": null,
+      "hardware_required": true,
+      "cloud_redistributable": true,
+      "origin_note": "Requested by msm/adreno GMU driver from linux-firmware; distinct from SQE and ZAP",
+      "default_missing_status": "MISSING"
+    },
+    {
+      "id": "audio-aw88261-acf",
+      "component": "Awinic AW88261 6-Channel Speaker Amplifier ACF",
+      "path": "awinic/caihong-aw88261-acf.bin",
+      "dts_node": "awinic,aw88261 (channels 0,1,2,3,5,6)",
+      "dts_firmware_name": "awinic/caihong-aw88261-acf.bin",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Board-specific amplifier profile referenced by all 6 aw88261 DTS nodes; never substitute another device's profile",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "audio-aw88261-cal",
+      "component": "Awinic AW88261 Speaker Calibration (Device-Specific)",
+      "path": "awinic/caihong-aw88261-speaker-cal.bin",
+      "dts_node": "awinic,aw88261 (driver-requested)",
+      "dts_firmware_name": null,
+      "hardware_required": false,
+      "cloud_redistributable": false,
+      "origin_note": "Per-device speaker calibration; never upload or reuse another device's calibration file",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "audio-tplg",
+      "component": "SM8650 Audio DSP Topology",
+      "path": "qcom/sm8650/SM8650-MTP-tplg.bin",
+      "dts_node": "sound (driver-requested)",
+      "dts_firmware_name": null,
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "AudioReach topology paired with caihong board UCM (do not blindly overwrite with generic MTP UCM)",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "wifi-wcn7850-amss",
+      "component": "Qualcomm WCN7850 Wi-Fi AMSS Firmware",
+      "path": "ath12k/WCN7850/hw2.0/amss.bin",
+      "dts_node": "pcieport0/wifi@0 (pci17cb,1107)",
+      "dts_firmware_name": "caihong",
+      "hardware_required": true,
+      "cloud_redistributable": true,
+      "origin_note": "ath12k uses DTS firmware-name='caihong' as board variant selector alongside WCN7850/hw2.0/amss.bin",
+      "default_missing_status": "MISSING"
+    },
+    {
+      "id": "wifi-wcn7850-m3",
+      "component": "Qualcomm WCN7850 Wi-Fi M3 Firmware",
+      "path": "ath12k/WCN7850/hw2.0/m3.bin",
+      "dts_node": "pcieport0/wifi@0 (pci17cb,1107)",
+      "dts_firmware_name": "caihong",
+      "hardware_required": true,
+      "cloud_redistributable": true,
+      "origin_note": "Required by ath12k WCN7850 hw2.0 driver",
+      "default_missing_status": "MISSING"
+    },
+    {
+      "id": "wifi-wcn7850-board2",
+      "component": "Qualcomm WCN7850 Wi-Fi Board Data (caihong variant)",
+      "path": "ath12k/WCN7850/hw2.0/board-2.bin",
+      "dts_node": "pcieport0/wifi@0 (pci17cb,1107)",
+      "dts_firmware_name": "caihong",
+      "hardware_required": true,
+      "cloud_redistributable": false,
+      "origin_note": "Must include variant=caihong board data entry matching DTS firmware-name='caihong'",
+      "default_missing_status": "LOCAL_ONLY"
+    },
+    {
+      "id": "bt-wcn7850",
+      "component": "Qualcomm WCN7850 Bluetooth Firmware",
+      "path": "qca/hmtbtfw20.tlv",
+      "dts_node": "bluetooth (driver-requested)",
+      "dts_firmware_name": null,
+      "hardware_required": true,
+      "cloud_redistributable": true,
+      "origin_note": "WCN7850 Bluetooth firmware from linux-firmware; paired with matching NVM (hmtnv20.b*)",
+      "default_missing_status": "MISSING"
+    }
   ]
 }

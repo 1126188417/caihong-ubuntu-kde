@@ -3,10 +3,10 @@ name: Build Caihong Ubuntu 26.04 ARM64 KDE
 on:
   push:
     branches:
-      - build/ubuntu-2604-kde
+      - 'build/ubuntu-2604-kde*'
     paths-ignore:
       - 'STATUS.md'
-      - 'RESULT.md'
+      - 'RESULT*.md'
       - 'README*.md'
       - 'docs/**'
   workflow_dispatch:
@@ -41,11 +41,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install GPG verification keyring
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring
+
       - name: Run preflight checks & unit tests
         run: |
-          chmod +x scripts/*.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
+          chmod +x scripts/*.sh scripts/*.py overlay/usr/local/bin/* overlay/usr/local/sbin/*
           ./scripts/preflight.sh
-          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s tests -v 2>&1 | tee out/preflight/unit-tests.txt
 
       - name: Upload preflight report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,7 +154,7 @@ jobs:
         env:
           ENABLE_ZRAM_DEFAULT: ${{ inputs.enable_zram_default || 'true' }}
         run: |
-          chmod +x scripts/rootfs.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
+          chmod +x scripts/rootfs.sh scripts/firmware_tool.py overlay/usr/local/bin/* overlay/usr/local/sbin/*
           sudo -E ./scripts/rootfs.sh --out out/rootfs-base
           sudo chown -R "$(id -u):$(id -g)" out/rootfs-base
 
@@ -189,15 +194,15 @@ jobs:
           name: rootfs-base
           path: in/rootfs-base
 
-      - name: Install image packing tools
+      - name: Install image packing & DTB audit tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils e2fsprogs kmod python3 zstd git
+            android-sdk-libsparse-utils device-tree-compiler e2fsprogs kmod python3 zstd git
 
       - name: Assemble candidate bundle
         run: |
-          chmod +x scripts/pack.sh
+          chmod +x scripts/pack.sh scripts/*.py scripts/*.sh
           sudo ./scripts/pack.sh \
             --kernel-candidate in/kernel-candidate \
             --kernel-control in/kernel-control \
@@ -230,17 +235,26 @@ jobs:
           name: caihong-ubuntu-26.04-kde-DEV-INCOMPLETE
           path: in/bundle
 
+      - name: Download kernel-candidate for exact byte verification
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-candidate
+          path: in/kernel-candidate
+
       - name: Install verification tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils device-tree-compiler e2fsprogs file git python3 zstd
+            android-sdk-libsparse-utils device-tree-compiler e2fsprogs file git python3 zstd xz-utils
 
       - name: Run offline verification suite
         id: run_verify
         run: |
-          chmod +x scripts/verify.sh
-          ./scripts/verify.sh --input in/bundle --report out/verify-report
+          chmod +x scripts/verify.sh scripts/*.py
+          ./scripts/verify.sh \
+            --input in/bundle \
+            --kernel-ref in/kernel-candidate \
+            --report out/verify-report
 
       - name: Upload PASSED verification report
         if: success()

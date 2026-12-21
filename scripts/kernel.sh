@@ -54,6 +54,26 @@ git clone --depth=1 "$GEZEOW_UBUNTU_REPO" "$WORK_DIR/gezeow"
 git -C "$WORK_DIR/gezeow" fetch --depth=1 origin "$GEZEOW_UBUNTU_COMMIT"
 git -C "$WORK_DIR/gezeow" checkout "$GEZEOW_UBUNTU_COMMIT"
 
+echo "[kernel:$VARIANT] Auditing Gezeow kernel patch equivalence against Osilvfe/linux@$KERNEL_CONTROL_COMMIT..."
+{
+  echo "gezeow_commit=$GEZEOW_UBUNTU_COMMIT"
+  echo "osilvfe_base_commit=$KERNEL_CONTROL_COMMIT"
+  if grep -n "mutex_trylock(&sc->lock)" "$WORK_DIR/src/drivers/power/supply/sc8547.c" >/dev/null 2>&1; then
+    echo "0001-sc8547-lock-order.patch=ALREADY_PRESENT_IN_BASE"
+    grep -n "mutex_trylock(&sc->lock)" "$WORK_DIR/src/drivers/power/supply/sc8547.c"
+  else
+    echo "0001-sc8547-lock-order.patch=NOT_FOUND_IN_BASE"
+  fi
+  if grep -n "HFI_PROP_DECODE_ORDER_OUTPUT" "$WORK_DIR/src/drivers/media/platform/qcom/iris/iris_hfi_gen2.c" >/dev/null 2>&1 && \
+     grep -n "V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE" "$WORK_DIR/src/drivers/media/platform/qcom/iris/iris_ctrls.c" >/dev/null 2>&1; then
+    echo "0002-iris-decode-order.patch=ALREADY_PRESENT_IN_BASE"
+    grep -n "HFI_PROP_DECODE_ORDER_OUTPUT" "$WORK_DIR/src/drivers/media/platform/qcom/iris/iris_hfi_gen2.c"
+  else
+    echo "0002-iris-decode-order.patch=NOT_FOUND_IN_BASE"
+  fi
+  echo "0003-pogo-ble-address.patch=INTENTIONALLY_DISABLED_BY_DEFAULT"
+} | tee "$OUT_DIR/patch-equivalence-audit.txt"
+
 if [[ "$VARIANT" == "candidate" ]]; then
   if ! git -C "$WORK_DIR/src" merge-base --is-ancestor "$KERNEL_UFS_QDEPTH_COMMIT" HEAD; then
     echo "[kernel:candidate] Cherry-picking UFS queue depth fix ($KERNEL_UFS_QDEPTH_COMMIT)..."
@@ -110,5 +130,5 @@ cp System.map "$OUT_DIR/System.map"
 cp Module.symvers "$OUT_DIR/Module.symvers"
 tar -C "$MOD_STAGE" -cf - lib/modules | zstd -T0 -9 -o "$OUT_DIR/modules.tar.zst"
 
-(cd "$OUT_DIR" && sha256sum Image "$(basename "$DTB_PATH")" modules.tar.zst KERNEL_RELEASE config > SHA256SUMS)
+(cd "$OUT_DIR" && sha256sum Image "$(basename "$DTB_PATH")" modules.tar.zst KERNEL_RELEASE config patch-equivalence-audit.txt > SHA256SUMS)
 echo "[kernel:$VARIANT] Built $KREL successfully."

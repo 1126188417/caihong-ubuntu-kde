@@ -70,27 +70,12 @@ rm -rf "$ROOTFS_DIR/var/log/"*.log "$ROOTFS_DIR/var/cache/apt/archives/"*.deb
 
 chroot "$ROOTFS_DIR" dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > "$OUT_DIR/packages.tsv"
 
-python3 - "$ROOTFS_DIR" "$OUT_DIR/firmware-status.json" <<'PYEOF'
-import json, sys
-from pathlib import Path
-
-rootfs = Path(sys.argv[1])
-out_json = Path(sys.argv[2])
-manifest = json.loads((rootfs / "usr/share/caihong/firmware-manifest.json").read_text())
-
-results = []
-for item in manifest["items"]:
-    p = rootfs / item["path"].lstrip("/")
-    status = "PRESENT" if p.exists() and p.stat().st_size > 0 else item.get("default_missing_status", "MISSING")
-    results.append({**item, "status": status})
-
-summary = {
-    "target": "oneplus,caihong",
-    "missing_count": sum(1 for r in results if r["status"] in ("MISSING", "LOCAL_ONLY")),
-    "items": results,
-}
-out_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
-PYEOF
+echo "[rootfs] Generating firmware-status.json via scripts/firmware_tool.py (read-only check)..."
+python3 scripts/firmware_tool.py \
+  --check \
+  --target "$ROOTFS_DIR" \
+  --manifest "$ROOTFS_DIR/usr/share/caihong/firmware-manifest.json" \
+  > "$OUT_DIR/firmware-status.json"
 
 echo "[rootfs] Archiving clean rootfs preserving xattrs, ACLs, capabilities..."
 tar --numeric-owner --xattrs --acls -C "$ROOTFS_DIR" -cf - . | zstd -T0 -9 -o "$OUT_DIR/ubuntu-rootfs.tar.zst"

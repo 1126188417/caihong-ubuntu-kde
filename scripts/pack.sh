@@ -27,12 +27,33 @@ echo "[pack] Verifying input artifact hashes..."
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-git clone --depth=1 "$AOSP_MKBOOTIMG_REPO" "$WORK_DIR/mkbootimg"
+echo "[pack] Checking out pinned AOSP mkbootimg ($AOSP_MKBOOTIMG_COMMIT)..."
+git init -q "$WORK_DIR/mkbootimg"
+git -C "$WORK_DIR/mkbootimg" remote add origin "$AOSP_MKBOOTIMG_REPO"
+git -C "$WORK_DIR/mkbootimg" fetch --depth=1 origin "$AOSP_MKBOOTIMG_COMMIT"
+git -C "$WORK_DIR/mkbootimg" checkout -q --detach "$AOSP_MKBOOTIMG_COMMIT"
 MKBOOTIMG_SHA="$(git -C "$WORK_DIR/mkbootimg" rev-parse HEAD)"
+if [[ "$MKBOOTIMG_SHA" != "$AOSP_MKBOOTIMG_COMMIT" ]]; then
+  echo "ERROR: mkbootimg SHA mismatch: expected $AOSP_MKBOOTIMG_COMMIT, got $MKBOOTIMG_SHA" >&2
+  exit 1
+fi
 
 DTB_FILE=$(find "$KCAND" -maxdepth 1 -name "*caihong*.dtb" | head -n 1)
+if [[ -z "$DTB_FILE" ]]; then
+  echo "ERROR: *caihong*.dtb not found in $KCAND" >&2
+  exit 1
+fi
+
+echo "[pack] Auditing compiled DTB firmware-name entries against firmware-manifest.json..."
+python3 scripts/audit-dtb-firmware.py \
+  --dtb "$DTB_FILE" \
+  --manifest overlay/usr/share/caihong/firmware-manifest.json \
+  --out "$OUT_DIR/dtb-firmware-audit.json"
+
 KREL="$(cat "$KCAND/KERNEL_RELEASE")"
-CMDLINE="root=PARTLABEL=userdata rw rootwait console=tty0 clk_ignore_unused pd_ignore_unused"
+# Aligned with Osilvfe/caihong-linux-rootfs@ea7880a9 config/caihong-direct-root-userdata-cmdline.txt,
+# omitting Arch-specific `systemd.mask=caihong-hw-report.service` which does not exist in Ubuntu.
+CMDLINE="console=tty0 fbcon=nodefer consoleblank=0 rw root=PARTLABEL=userdata rootfstype=ext4 rootwait quiet loglevel=4 panic=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused"
 
 echo "[pack] Building Android boot header v2 (INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img)..."
 python3 "$WORK_DIR/mkbootimg/mkbootimg.py" \
@@ -79,17 +100,23 @@ cp README-先读.md "$OUT_DIR/README-先读.md"
 cp README-先读.md "$OUT_DIR/INSTALL-ONLY-DO-NOT-BOOT/README-严禁直接启动.md"
 cp docs/RECOVERY.md "$OUT_DIR/RECOVERY.md"
 cp docs/KNOWN-ISSUES.md "$OUT_DIR/KNOWN-ISSUES.md"
+cp docs/TRIAL-USB-DESIGN.md "$OUT_DIR/TRIAL-USB-DESIGN.md"
 cp scripts/local-firmware-import.sh "$OUT_DIR/local-firmware-import.sh"
+cp scripts/firmware_tool.py "$OUT_DIR/firmware_tool.py"
+cp scripts/trial-usb-select.sh "$OUT_DIR/trial-usb-select.sh"
+cp scripts/trial_usb_guard.py "$OUT_DIR/trial_usb_guard.py"
 cp "$KCAND/ufs-source-audit.txt" "$OUT_DIR/candidate-ufs-audit.txt"
 cp "$KCTRL/ufs-source-audit.txt" "$OUT_DIR/control-ufs-audit.txt"
 cp "$KCAND/applied-patches.txt" "$OUT_DIR/applied-patches.txt"
+cp "$KCAND/patch-equivalence-audit.txt" "$OUT_DIR/patch-equivalence-audit.txt"
 
 python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
 out_dir, krel, mkboot_sha, raw_bytes, cmdline = sys.argv[1:6]
-fw = json.loads((Path(out_dir) / "firmware-status.json").read_text())
+fw = json.loads((Path(out_dir) / "firmware-status.json").read_text(encoding="utf-8"))
+dtb_audit = json.loads((Path(out_dir) / "dtb-firmware-audit.json").read_text(encoding="utf-8"))
 manifest = {
     "target": "caihong-8gb-ubuntu-26.04-arm64-kde",
     "kernel_release": krel,
@@ -97,12 +124,13 @@ manifest = {
     "mkbootimg_commit": mkboot_sha,
     "boot_cmdline": cmdline,
     "ext4_raw_bytes": int(raw_bytes),
-    "firmware_missing_count": fw["missing_count"],
-    "dev_incomplete": fw["missing_count"] > 0,
+    "firmware_missing_count": fw["missing_required_count"],
+    "dtb_firmware_audit_passed": dtb_audit["passed"],
+    "dev_incomplete": fw["missing_required_count"] > 0,
     "hardware_test": "NOT_TESTED",
     "device_write_authorized": False,
 }
-(Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+(Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 PYEOF
 
 (
@@ -110,6 +138,6 @@ PYEOF
   sha256sum \
     INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
-    manifest.json sources.lock packages.tsv firmware-status.json > SHA256SUMS
+    manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json > SHA256SUMS
 )
 echo "[pack] Candidate bundle assembled successfully."
