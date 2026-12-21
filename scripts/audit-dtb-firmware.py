@@ -8,6 +8,16 @@ import sys
 from pathlib import Path
 
 
+def _split_dtc_strings(expr: str):
+    """Extract strings from a DTS/DTB property expression, splitting dtc's \0 string-list escapes."""
+    out = []
+    for raw in re.findall(r'"([^"]+)"', expr):
+        for part in raw.replace("\x00", "\\0").split("\\0"):
+            if part:
+                out.append(part)
+    return out
+
+
 def parse_enabled_dtb_firmware(dts_text: str):
     """Extract firmware-name string lists from enabled DTS/DTB nodes (handles single & multi-line)."""
     stack = []
@@ -29,7 +39,7 @@ def parse_enabled_dtb_firmware(dts_text: str):
             fw_buf += " " + line
             if ";" in line:
                 if stack:
-                    strings = re.findall(r'"([^"]+)"', fw_buf.split(";", 1)[0])
+                    strings = _split_dtc_strings(fw_buf.split(";", 1)[0])
                     nodes[stack[-1]]["firmware_names"].extend(strings)
                 collecting_fw = False
                 fw_buf = ""
@@ -58,7 +68,7 @@ def parse_enabled_dtb_firmware(dts_text: str):
             continue
         if re.match(r'^firmware-name\s*=', line):
             if ";" in line:
-                strings = re.findall(r'"([^"]+)"', line.split("=", 1)[1].split(";", 1)[0])
+                strings = _split_dtc_strings(line.split("=", 1)[1].split(";", 1)[0])
                 cur["firmware_names"].extend(strings)
             else:
                 collecting_fw = True

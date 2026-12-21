@@ -177,6 +177,17 @@
       "cloud_redistributable": true,
       "origin_note": "WCN7850 Bluetooth firmware from linux-firmware; paired with matching NVM (hmtnv20.b*)",
       "default_missing_status": "MISSING"
+    },
+    {
+      "id": "camera-icp",
+      "component": "Qualcomm Camera ICP Firmware (Inherited from sm8650.dtsi)",
+      "path": "qcom/sm8650/CAMERA_ICP.mbn",
+      "dts_node": "camera_icp",
+      "dts_firmware_name": "qcom/sm8650/CAMERA_ICP.mbn",
+      "hardware_required": false,
+      "cloud_redistributable": false,
+      "origin_note": "Enabled by &camera_icp (status=okay) in sm8650-oneplus-caihong.dts inheriting firmware-name from sm8650.dtsi; required only for camera subsystem bring-up, not desktop boot",
+      "default_missing_status": "LOCAL_ONLY"
     }
   ]
 }
