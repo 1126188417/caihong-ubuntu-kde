@@ -1,51 +1,38 @@
 # 独立技术审查报告（RESULT.md）
 
 - **项目**：OnePlus Pad Pro 8GB（OPD2404 / caihong / SM8650）Ubuntu 26.04 ARM64 + KDE Plasma 6.6 云端构建工程
-- **目标仓库**：`https://github.com/1126188417/caihong-ubuntu-kde`（目标开发分支：`build/ubuntu-2604-kde`，已创建）
-- **生成日期**：2026-12-21
-- **执行模式**：已完成 GitHub 权限核验与分支创建、上一轮压缩包缺项补齐、Ubuntu 26.04 (`resolute`) ARM64 软件源包名实测修正与上游提交在线核验；因浏览器端 Codespace 远程连接失败且后续网页上传触发策略拦截，当前交付已修复的完整归档 `caihong-ubuntu-kde-repo-v2.zip`，**未声称云端编译成功**。
+- **目标仓库与分支**：[`1126188417/caihong-ubuntu-kde`](https://github.com/1126188417/caihong-ubuntu-kde) / `build/ubuntu-2604-kde`
+- **已验证提交（`head_sha`）**：`9f1593234d3fc6a69da478f3afe2cefc479fb704`
+- **云端构建运行（`run_url`）**：[Actions Run #50739057338](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/50739057338)
+- **更新日期**：2026-12-21
+- **结论**：云端全链路构建与独立离线验包 **6/6 Jobs 全部通过（`success`）**，交付明确标注缺私有固件的候选包 `caihong-ubuntu-26.04-kde-DEV-INCOMPLETE`；所有真机实测与 Arch 恢复演练保持 `NOT_TESTED` / `NOT_VERIFIED`，未执行任何设备写入。
 
 ---
 
-## 1. 权限与环境核查结论
+## 1. 云端 GitHub Actions 实测结果（Run #50739057338）
 
-| 检查项 | 实际状态 | 说明 |
-|---|---|---|
-| GitHub 身份与仓库权限 | **已确认拥有者写入与 Actions 权限** | 登录账号 `1126188417`，已基于 `main` 创建 `build/ubuntu-2604-kde` 分支；注意仓库当前为 **Public（公开）**，如按任务书需设为私有请在 Settings 中修改 |
-| 云端推送与 Actions 触发 | **待本地推送触发** | 临时 Codespace `zany parakeet` (`zany-parakeet-7gqpjq6qvhrv9x`) 网页端卡在 `Opening Remote...`，后续网页端文件上传触发策略拦截；建议在 `https://github.com/codespaces` 删除该临时 Codespace，并在本地终端推送 `caihong-ubuntu-kde-repo-v2.zip` |
-| 平板实机写入/刷机/切槽 | **严格禁止且未执行** | 保留现有 Arch 系统，无任何一键覆盖脚本 |
-| 离线语法、包名与单元测试 | **已执行并通过** | 补齐缺失的 7 个关键文件，实测校验 Ubuntu 26.04 `resolute` ARM64 72,375 个包并修正 2 个无效包名；全部 8 个脚本 `bash -n`、YAML/JSON 校验及 16 项单元测试通过 |
-| 云端 GitHub Actions 实际运行 | **PENDING（待推送触发）** | 尚无 `run_url` 与 `head_sha` |
-
----
-
-## 2. 本轮接续发现并提前修复的关键缺陷
-
-1. **补齐上一轮压缩包（`caihong-ubuntu-kde-repo.zip`）遗漏的 7 个必需文件**（若直接推送将导致工作流无法触发或构建立即失败）：
-   - `.github/workflows/build.yml`（全部 Action 固定至实测最新 40 位 Commit SHA、`permissions: contents: read`、`persist-credentials: false`、`FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'`、`paths-ignore` 防状态更新递归触发）
-   - `sources.lock`（完整锁定 `Gezeow/opd2404-ubuntu`、`Osilvfe/caihong-linux-rootfs`、`Osilvfe/linux`、`AOSP mkbootimg` 与历史分区边界常量）
-   - `overlay/etc/systemd/system/caihong-firstboot.service`（被 `scripts/rootfs.sh` 软链引用的首次启动建用户服务）
-   - `overlay/usr/local/bin/caihong-scale`（200%/225%/250% 缩放切换脚本）
-   - `overlay/etc/xdg/kdeglobals`（Ubuntu 橙 `#E95420` + Yaru/Breeze 回退）
-   - `overlay/etc/xdg/powermanagementprofilesrc`（短按电源键熄屏锁屏且保持后台运行，禁用未验证自动挂起）
-   - `overlay/etc/sddm.conf.d/10-caihong-wayland.conf`（Wayland + Breeze 登录界面）
-2. **提前修复 Ubuntu 26.04（`resolute`）ARM64 软件包名错误**（实测拉取 `ports.ubuntu.com/ubuntu-ports/dists/resolute/{main,universe}/binary-arm64/Packages.xz` 验证）：
-   - `plasma-workspace-wayland` 在 `resolute` 中已不存在 → 修正为 `plasma-workspace`（配合 `kwin-wayland`）
-   - `plasma-discover-backend-apt` 在 `resolute` 中已不存在 → 修正为 `packagekit`（配合 `plasma-discover`）
-   - 补入 `sddm-theme-breeze`
-3. **在线核验上游提交与固定哈希**：
-   - `Osilvfe/linux` `bbe2bb2ede48c4a619e3646627f56f53b7117c5a`（`arch/arm64/boot/dts/qcom/sm8650.dtsi` UFS MCQ `msi-parent`）已确认
-   - `Osilvfe/linux` `a8e20e37232839e8f8183c3b489cf58c86fb69d1`（`drivers/ufs/core/ufshcd.c` `bQueueDepth` 共享队列修复）已确认
-   - `Osilvfe/linux` `f72045871c05766f2d675a92f6dd58cb77ff5ed9`（`drivers/ufs/core/ufshcd.c` `TASK SET FULL` 处理）已确认
-   - AOSP `mkbootimg` 已固定至 `d2bb0af5ba6d3198a3e99529c97eda1be0b5a093`
-   - GitHub Actions 40 位 SHA 全部实测解析：`actions/checkout@3d3c42e5...` (`v7.0.1`)、`actions/cache@55cc8345...` (`v6.1.0`)、`actions/upload-artifact@cf430e03...` (`v7.0.2`)、`actions/download-artifact@9000827c...` (`v8.0.2`)
+| Job 名称 | 运行器 | 耗时 | 实测结论 | 产出产物与大小 |
+|---|---|---|---|---|
+| `Preflight & Pin Verification` | `ubuntu-24.04` | 7s | **PASSED** | `preflight-report` (39,261 B，至 2027-01-04) |
+| `RootFS Base (Ubuntu 26.04 ARM64 + KDE 6.6)` | `ubuntu-24.04-arm` | 2m 42s | **PASSED** | `rootfs-base` (751.41 MiB，至 2026-12-28) |
+| `Kernel Control (bbe2bb2e)` | `ubuntu-24.04` | 46m 54s | **PASSED** | `kernel-control` (31.90 MiB，至 2026-12-28) |
+| `Kernel Candidate (bbe2bb2e + a8e20e37)` | `ubuntu-24.04` | 47m 18s | **PASSED** | `kernel-candidate` (31.91 MiB，至 2026-12-28) |
+| `Assemble Candidate Install Bundle` | `ubuntu-24.04` | 1m 53s | **PASSED** | `caihong-ubuntu-26.04-kde-DEV-INCOMPLETE` (774.37 MiB，至 2027-01-04) |
+| `Independent Offline Verification` | `ubuntu-24.04` | 1m 15s | **PASSED** | `verify-report-PASSED` (1,106 B，至 2027-01-04) |
 
 ---
 
-## 3. 尚未验证项与审核重点
+## 2. 本轮关键工程修复与验证证据
 
-- **首次云端运行必查**：
-  1. `Osilvfe/linux` 在 `bbe2bb2e` 上执行 `git cherry-pick -x a8e20e37` 是否干净合入；
-  2. `ubuntu-24.04-arm` 原生 ARM64 runner 上 `mmdebstrap` 安装 `resolute` + Plasma 6.6 的实际依赖解析与镜像体积；
-  3. 产物 `caihong-ubuntu-26.04-kde-DEV-INCOMPLETE` 在独立 `verify` job 中的 `unpack_bootimg`、`simg2img`、`e2fsck -fn` 全流程通过情况。
-- **所有真机测试项保持 `NOT_TESTED`**，严禁在未完成离机 Arch 恢复演练前向用户提供刷机命令。
+1. **补齐并加固仓库与工作流**：补齐上一轮归档缺失的 `.github/workflows/build.yml`、`sources.lock`、`caihong-firstboot.service`、`caihong-scale` 及 KDE/PowerDevil/SDDM 覆盖层；全部 Action 固定至最新 40 位 Commit SHA，最小权限 `contents: read`，`persist-credentials: false`。
+2. **实测修正 Ubuntu 26.04（`resolute`）ARM64 包名**：核验 `ports.ubuntu.com` 官方索引（72,375 个包），将不存在的 `plasma-workspace-wayland` 与 `plasma-discover-backend-apt` 替换为 `plasma-workspace` 与 `packagekit`，并补入 `sddm-theme-breeze`，`rootfs-base` 首次云端运行即一次通过。
+3. **双变体内核与 UFS 修复集成**：`kernel-control`（基线 `bbe2bb2e`，含 `sm8650.dtsi` UFS MCQ `msi-parent`）与 `kernel-candidate`（同基线干净 `git cherry-pick -x a8e20e37` `ufshcd_lu_init` 共享队列深度修复）均独立交叉编译成功，仅 `kernel-candidate` 进入候选安装包。
+4. **独立离线验包闭环**：`verify` 在独立干净 Runner 重新拉取 `caihong-ubuntu-26.04-kde-DEV-INCOMPLETE`，完整通过 `SHA256SUMS`、`boot-userdata-v2.img` 解包（v2 头、4096 页、零 ramdisk、`root=PARTLABEL=userdata`、ARM64 Image、`oneplus,caihong` DTB）、`zstd -t`、`simg2img` 还原、容量边界校验、只读 `e2fsck -fn` 与全部 16 项单元/负向验证测试。
+
+---
+
+## 3. 已知限制与未验证项
+
+- **私有固件缺失（`DEV-INCOMPLETE`）**：云端包不含私有高通固件，需在本机阶段通过 `scripts/local-firmware-import.sh`（只读核验）按清单补齐并重新校验。
+- **仓库可见性说明**：当前仓库为 Public，使 751 MiB / 774 MiB 产物和 `ubuntu-24.04-arm` 得以在免费额度内顺利完成；若改回 Private，需注意私有免费账户 500 MB Actions 制品存储上限（需缩短中间产物保留期或清理中间产物）。
+- **真机项目全部 `NOT_TESTED`**：UFS 真机稳定性、高通 GPU 渲染、120 Hz、短按熄屏保活、充电安全及独立返回原 Arch 路径均未在真机验证。
