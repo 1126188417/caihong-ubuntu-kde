@@ -1,0 +1,15 @@
+{
+  "device": "oneplus,caihong",
+  "soc": "qcom,sm8650",
+  "note": "Proprietary device-extracted firmware is NEVER uploaded to GitHub. Missing items mark the cloud bundle DEV-INCOMPLETE.",
+  "items": [
+    {"name": "Adreno GPU zap/gmu", "path": "/lib/firmware/qcom/sm8650/a750_sqe.fw", "license": "Proprietary/Redistributable-Check", "default_missing_status": "MISSING"},
+    {"name": "ADSP DSP", "path": "/lib/firmware/qcom/sm8650/adsp.mbn", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
+    {"name": "CDSP DSP", "path": "/lib/firmware/qcom/sm8650/cdsp.mbn", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
+    {"name": "Wi-Fi (WCN7850)", "path": "/lib/firmware/ath12k/WCN7850/hw2.0/amss.bin", "license": "linux-firmware", "default_missing_status": "MISSING"},
+    {"name": "Bluetooth (WCN7850)", "path": "/lib/firmware/qca/hpnv21.bin", "license": "linux-firmware", "default_missing_status": "MISSING"},
+    {"name": "Touchscreen", "path": "/lib/firmware/goodix/gt9916_cfg.bin", "license": "Proprietary-Local-Extract", "default_missing_status": "LOCAL_ONLY"},
+    {"name": "Iris Video Decoder", "path": "/lib/firmware/qcom/vpu/vpu33_p4.mbn", "license": "linux-firmware", "default_missing_status": "MISSING"},
+    {"name": "Audio UCM", "path": "/usr/share/alsa/ucm2/Qualcomm/sm8650/HiFi.conf", "license": "BSD/MIT", "default_missing_status": "MISSING"}
+  ]
+}

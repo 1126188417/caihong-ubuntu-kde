@@ -1,0 +1,259 @@
+name: Build Caihong Ubuntu 26.04 ARM64 KDE
+
+on:
+  push:
+    branches:
+      - build/ubuntu-2604-kde
+    paths-ignore:
+      - 'STATUS.md'
+      - 'RESULT.md'
+      - 'README*.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      enable_zram_default:
+        description: 'Enable reversible single zram0 (4GB cap) by default'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  preflight:
+    name: Preflight & Pin Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run preflight checks & unit tests
+        run: |
+          chmod +x scripts/*.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
+          ./scripts/preflight.sh
+          python3 -m unittest discover -s tests -v
+
+      - name: Upload preflight report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preflight-report
+          path: out/preflight/
+          retention-days: 14
+
+  kernel-control:
+    name: Kernel Control (bbe2bb2e)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache flex gcc-aarch64-linux-gnu \
+            git kmod libelf-dev libssl-dev zstd device-tree-compiler
+
+      - name: Cache ccache (control)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-kernel-control-${{ hashFiles('sources.lock', 'scripts/kernel.sh', 'patches/**') }}
+          restore-keys: ccache-kernel-control-
+
+      - name: Build control kernel
+        run: |
+          chmod +x scripts/kernel.sh
+          ./scripts/kernel.sh --variant control --out out/kernel-control
+
+      - name: Upload kernel-control artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-control
+          path: out/kernel-control/
+          retention-days: 7
+
+  kernel-candidate:
+    name: Kernel Candidate (bbe2bb2e + a8e20e37)
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache flex gcc-aarch64-linux-gnu \
+            git kmod libelf-dev libssl-dev zstd device-tree-compiler
+
+      - name: Cache ccache (candidate)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-kernel-candidate-${{ hashFiles('sources.lock', 'scripts/kernel.sh', 'patches/**') }}
+          restore-keys: ccache-kernel-candidate-
+
+      - name: Build candidate kernel
+        run: |
+          chmod +x scripts/kernel.sh
+          ./scripts/kernel.sh --variant candidate --out out/kernel-candidate
+
+      - name: Upload kernel-candidate artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-candidate
+          path: out/kernel-candidate/
+          retention-days: 7
+
+  rootfs-base:
+    name: RootFS Base (Ubuntu 26.04 ARM64 + KDE 6.6)
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mmdebstrap & archive tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mmdebstrap ubuntu-keyring rsync zstd tar python3
+
+      - name: Build Ubuntu 26.04 ARM64 KDE rootfs
+        env:
+          ENABLE_ZRAM_DEFAULT: ${{ inputs.enable_zram_default || 'true' }}
+        run: |
+          chmod +x scripts/rootfs.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
+          sudo -E ./scripts/rootfs.sh --out out/rootfs-base
+          sudo chown -R "$(id -u):$(id -g)" out/rootfs-base
+
+      - name: Upload rootfs-base artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rootfs-base
+          path: out/rootfs-base/
+          retention-days: 7
+
+  assemble:
+    name: Assemble Candidate Install Bundle
+    needs: [kernel-control, kernel-candidate, rootfs-base]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download kernel-candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-candidate
+          path: in/kernel-candidate
+
+      - name: Download kernel-control
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel-control
+          path: in/kernel-control
+
+      - name: Download rootfs-base
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rootfs-base
+          path: in/rootfs-base
+
+      - name: Install image packing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils e2fsprogs kmod python3 zstd git
+
+      - name: Assemble candidate bundle
+        run: |
+          chmod +x scripts/pack.sh
+          sudo ./scripts/pack.sh \
+            --kernel-candidate in/kernel-candidate \
+            --kernel-control in/kernel-control \
+            --rootfs in/rootfs-base \
+            --out out/bundle
+          sudo chown -R "$(id -u):$(id -g)" out/bundle
+          df -h /
+
+      - name: Upload candidate bundle (DEV-INCOMPLETE)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: caihong-ubuntu-26.04-kde-DEV-INCOMPLETE
+          path: out/bundle/
+          retention-days: 14
+
+  verify:
+    name: Independent Offline Verification
+    needs: assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download assembled candidate bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: caihong-ubuntu-26.04-kde-DEV-INCOMPLETE
+          path: in/bundle
+
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils device-tree-compiler e2fsprogs file git python3 zstd
+
+      - name: Run offline verification suite
+        id: run_verify
+        run: |
+          chmod +x scripts/verify.sh
+          ./scripts/verify.sh --input in/bundle --report out/verify-report
+
+      - name: Upload PASSED verification report
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-report-PASSED
+          path: out/verify-report/
+          retention-days: 14
+
+      - name: Upload FAILED verification report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-report-FAILED
+          path: out/verify-report/
+          retention-days: 14
