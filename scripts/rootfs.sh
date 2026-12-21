@@ -27,7 +27,7 @@ PKGS=(
   systemd systemd-sysv dbus udev polkitd sudo ca-certificates locales tzdata
   network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber
   libgl1-mesa-dri mesa-vulkan-drivers
-  plasma-desktop plasma-workspace kwin-wayland
+  plasma-desktop plasma-workspace plasma-session-wayland kwin-wayland
   dolphin konsole plasma-discover packagekit
   sddm sddm-theme-breeze powerdevil kscreen
   fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
