@@ -1,0 +1,25 @@
+# Upstream source locks for OnePlus Pad Pro (caihong / OPD2404 / SM8650)
+# Ubuntu 26.04 LTS (resolute) ARM64 + KDE Plasma 6.6 cloud build
+
+GEZEOW_UBUNTU_REPO="https://github.com/Gezeow/opd2404-ubuntu.git"
+GEZEOW_UBUNTU_COMMIT="d7fe977669d7f950645cef5f05da9735ce805da5"
+
+OSILVFE_ROOTFS_REPO="https://github.com/Osilvfe/caihong-linux-rootfs.git"
+OSILVFE_ROOTFS_COMMIT="ea7880a94e92cba3b010a43058491cd3c744aa56"
+
+OSILVFE_LINUX_REPO="https://github.com/Osilvfe/linux.git"
+KERNEL_CONTROL_COMMIT="bbe2bb2ede48c4a619e3646627f56f53b7117c5a"
+KERNEL_UFS_QDEPTH_COMMIT="a8e20e37232839e8f8183c3b489cf58c86fb69d1"
+KERNEL_UFS_TSF_COMMIT="f72045871c05766f2d675a92f6dd58cb77ff5ed9"
+KERNEL_LEGACY_REF_COMMIT="77f2f22ff4f924640fb06d8818e22385ea17974a"
+
+AOSP_MKBOOTIMG_REPO="https://android.googlesource.com/platform/system/tools/mkbootimg"
+AOSP_MKBOOTIMG_COMMIT="d2bb0af5ba6d3198a3e99529c97eda1be0b5a093"
+
+UBUNTU_MIRROR="http://ports.ubuntu.com/ubuntu-ports"
+UBUNTU_SUITE="resolute"
+UBUNTU_ARCH="arm64"
+
+# Historical device partition bounds (offline sanity check only; never used to derive write commands)
+HIST_SDA14_BYTES=235670663168
+HIST_BOOT_B_BYTES=201326592

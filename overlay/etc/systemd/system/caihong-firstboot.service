@@ -1,0 +1,18 @@
+[Unit]
+Description=Caihong Ubuntu 26.04 KDE Offline First-Boot User Setup
+ConditionPathExists=/usr/local/sbin/caihong-firstboot-setup.sh
+Before=sddm.service getty@tty1.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/caihong-firstboot-setup.sh
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
