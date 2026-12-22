@@ -293,6 +293,7 @@ def _run_vm_case(
     stop_patterns: List[str],
     delayed_usb_disk: Optional[Path] = None,
     tmp: Optional[Path] = None,
+    attach_usb_kbd: bool = False,
 ) -> Dict[str, object]:
     """Launch isolated qemu-system-aarch64 TCG VM, stream serial log, optionally hotplug USB via QMP, and verify internal disk hash."""
     sha_before = sha256_file(internal_disk)
@@ -317,6 +318,8 @@ def _run_vm_case(
             "-drive", f"if=none,id=usbstick{idx},file={ud},format=raw",
             "-device", f"usb-storage,drive=usbstick{idx},bus=xhci.0",
         ])
+    if attach_usb_kbd:
+        cmd.extend(["-device", "usb-kbd,bus=xhci.0"])
 
     qmp_sock: Optional[Path] = None
     if delayed_usb_disk is not None and tmp is not None:
@@ -336,6 +339,10 @@ def _run_vm_case(
     switch_root_seen = False
     systemd_pid1_seen = False
     multi_user_reached = False
+    login_prompt_seen = False
+    sddm_seen = False
+    plasma_seen = False
+    usb_kbd_enumerated = False
     fail_closed_line = ""
 
     import select
@@ -362,8 +369,16 @@ def _run_vm_case(
                     switch_root_seen = True
                 if re.search(r"systemd\[1\]:", clean):
                     systemd_pid1_seen = True
-                if "Reached target multi-user.target" in clean or "Reached target Multi-User System" in clean or "login:" in clean:
+                if "Reached target multi-user.target" in clean or "Reached target Multi-User System" in clean:
                     multi_user_reached = True
+                if "login:" in clean:
+                    login_prompt_seen = True
+                if "sddm" in clean.lower():
+                    sddm_seen = True
+                if "plasmashell" in clean.lower() or "startplasma" in clean.lower():
+                    plasma_seen = True
+                if "QEMU USB Keyboard" in clean or "usb-kbd" in clean or "hid-generic" in clean:
+                    usb_kbd_enumerated = True
                 if "FAIL-CLOSED [" in clean and not fail_closed_line:
                     fail_closed_line = clean
 
@@ -409,6 +424,11 @@ def _run_vm_case(
         "switch_root_seen": switch_root_seen,
         "systemd_pid1_seen": systemd_pid1_seen,
         "reached_multi_user_target": multi_user_reached,
+        "login_prompt_seen": login_prompt_seen,
+        "sddm_seen": sddm_seen,
+        "plasma_seen": plasma_seen,
+        "usb_kbd_attached_same_bus": attach_usb_kbd,
+        "usb_kbd_enumerated": usb_kbd_enumerated if attach_usb_kbd else None,
         "fail_closed_line": fail_closed_line,
         "stop_pattern_hit": stop_hit,
         "delayed_usb_hotplugged": hotplugged if delayed_usb_disk else None,
@@ -503,6 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             usb_disks=[usb_pos],
             timeout_secs=150,
             stop_patterns=["Reached target multi-user.target", "Reached target Multi-User System", "login:"],
+            attach_usb_kbd=True,
         )
 
         # Case 2: Negative — No USB drive attached (only simulated internal disk)

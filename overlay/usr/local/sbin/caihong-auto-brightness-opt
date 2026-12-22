@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Optional, disabled-by-default ambient-light backlight controller for OnePlus Pad Pro (caihong).
+
+Plasma 6 PowerDevil natively consumes iio-sensor-proxy; therefore this script is NEVER enabled by
+default so that at most one component writes display brightness at any time.
+Supports:
+  - Min/max brightness clamps
+  - Lux hysteresis deadband
+  - Automatic pause after manual brightness adjustment
+  - Graceful read-only degradation when sensor or backlight sysfs is absent
+  - Screen-off (bl_power != 0 or brightness == 0) guard: never lights up a dark display
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+LUX_CURVE = (
+    0.0, 8.96, 30.8, 71.4, 512.0, 952.5,
+    1304.0, 1651.5, 1867.3333333333333, 7030.0, 40000.0,
+)
+
+
+@dataclass
+class AutoBrightnessConfig:
+    min_pct: float = 5.0
+    max_pct: float = 100.0
+    hysteresis_pct: float = 4.0
+    manual_pause_secs: float = 300.0
+
+
+def lux_to_pct(lux: float, min_pct: float = 5.0, max_pct: float = 100.0) -> float:
+    if lux <= LUX_CURVE[0]:
+        raw = 0.0
+    elif lux >= LUX_CURVE[-1]:
+        raw = 100.0
+    else:
+        raw = 100.0
+        for i in range(len(LUX_CURVE) - 1):
+            lo, hi = LUX_CURVE[i], LUX_CURVE[i + 1]
+            if lo <= lux <= hi:
+                frac = (lux - lo) / (hi - lo) if hi > lo else 0.0
+                raw = (i + frac) * 10.0
+                break
+    return max(min_pct, min(max_pct, raw))
+
+
+class BacklightController:
+    """Testable single-step backlight controller with screen-off, hysteresis, and manual-override guards."""
+
+    def __init__(self, backlight_dir: Path, cfg: Optional[AutoBrightnessConfig] = None) -> None:
+        self.backlight_dir = backlight_dir
+        self.cfg = cfg or AutoBrightnessConfig()
+        self.last_written_raw: Optional[int] = None
+        self.last_applied_pct: Optional[float] = None
+        self.paused_until: float = 0.0
+
+    def _read_int(self, name: str) -> Optional[int]:
+        p = self.backlight_dir / name
+        if not p.is_file():
+            return None
+        try:
+            return int(p.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def is_screen_off(self) -> bool:
+        bl_power = self._read_int("bl_power")
+        if bl_power is not None and bl_power != 0:
+            return True
+        cur = self._read_int("brightness")
+        if cur is not None and cur == 0:
+            return True
+        return False
+
+    def step(self, lux: Optional[float], now: Optional[float] = None, other_writer_active: bool = False) -> dict:
+        ts = time.monotonic() if now is None else now
+        if other_writer_active:
+            return {"action": "skip_other_writer_active", "written": None}
+        if lux is None:
+            return {"action": "degrade_missing_sensor", "written": None}
+        max_b = self._read_int("max_brightness")
+        cur_b = self._read_int("brightness")
+        if max_b is None or max_b <= 0 or cur_b is None:
+            return {"action": "degrade_missing_backlight", "written": None}
+        if self.is_screen_off():
+            return {"action": "skip_screen_off", "written": None}
+
+        # Detect external/manual brightness adjustment
+        if self.last_written_raw is not None and cur_b != self.last_written_raw:
+            self.paused_until = ts + self.cfg.manual_pause_secs
+            self.last_written_raw = cur_b
+            return {"action": "paused_manual_override", "written": None, "paused_until": self.paused_until}
+
+        if ts < self.paused_until:
+            return {"action": "skip_paused", "written": None, "paused_until": self.paused_until}
+
+        target_pct = lux_to_pct(lux, self.cfg.min_pct, self.cfg.max_pct)
+        if self.last_applied_pct is not None and abs(target_pct - self.last_applied_pct) < self.cfg.hysteresis_pct:
+            return {"action": "skip_hysteresis", "written": None, "target_pct": round(target_pct, 2)}
+
+        target_raw = max(1, min(max_b, int(round(max_b * target_pct / 100.0))))
+        (self.backlight_dir / "brightness").write_text(f"{target_raw}\n", encoding="utf-8")
+        self.last_written_raw = target_raw
+        self.last_applied_pct = target_pct
+        return {"action": "applied", "written": target_raw, "target_pct": round(target_pct, 2)}
+
+
+if __name__ == "__main__":
+    print("caihong-auto-brightness-opt is disabled by default (PowerDevil + iio-sensor-proxy is active).")

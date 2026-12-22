@@ -129,6 +129,12 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
     "${TRIAL_EXTRA[@]}"
 fi
 
+R8_DUAL_PY="$SCRIPT_DIR/verify_r8_dual_root.py"
+if [[ -f "$R8_DUAL_PY" && -f "$IN_DIR/trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst" ]]; then
+  echo "[verify] 6. Independently auditing R8 desktop, PowerDevil, zram & board configs on BOTH ext4 roots..."
+  python3 "$R8_DUAL_PY"     --bundle-dir "$IN_DIR"     --report-out "$REPORT_DIR/r8-desktop-hardware-audit.json"
+fi
+
 if [[ -d "tests" ]]; then
   echo "[verify] Running full unittest suite (capturing stdout & stderr)..."
   python3 -m unittest discover -s tests -v 2>&1 | tee "$REPORT_DIR/tests.txt"

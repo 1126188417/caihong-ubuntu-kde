@@ -1,0 +1,99 @@
+{
+  "round": "R8-Enhanced",
+  "target_device": "OnePlus Pad Pro (OPD2404 / caihong / SM8650 / 8+256GB)",
+  "hardware_test": "NOT_TESTED",
+  "arch_restore": "NOT_VERIFIED",
+  "device_write_authorized": false,
+  "sources": [
+    {
+      "id": "osilvfe-linux-baseline",
+      "repo": "https://github.com/Osilvfe/linux",
+      "commit": "bbe2bb2ede48c4a619e3646627f56f53b7117c5a",
+      "candidate_patch": "a8e20e37",
+      "license": "GPL-2.0-only",
+      "decision": "reused_verified_r3_kernels",
+      "ancestry_verified": {
+        "f72045871_ufs_flow_control_in_bbe2bb2e": true,
+        "9ad8cca57_ath12k_5ghz_in_bbe2bb2e": true
+      },
+      "notes": "Both control (bbe2bb2e) and candidate (bbe2bb2e + a8e20e37) already contain UFS flow control f72045871 and ath12k 5 GHz fix 9ad8cca57; no duplicate patching, no global MCQ disable."
+    },
+    {
+      "id": "onlymykazari-single-system-slot-protection",
+      "repo": "https://github.com/onlymykazari/caihong-linux-rootfs",
+      "commit": "05d4662f1",
+      "license": "GPL-2.0-only (referenced policy)",
+      "decision": "policy_enforced_no_slot_tools_installed",
+      "notes": "Default Ubuntu image intentionally omits caihong-slot, caihong-mark-boot-successful, caihong-grow-rootfs, and internal UFS automount so single-system B-slot Arch userdata is never touched or slot-switched."
+    },
+    {
+      "id": "osilvfe-board-configs",
+      "repo": "https://github.com/Osilvfe/caihong-linux-rootfs",
+      "commit": "ea7880a94e92cba3b010a43058491cd3c744aa56",
+      "license": "GPL-2.0-only",
+      "decision": "selective_port",
+      "ported_files": [
+        "overlay/etc/modules-load.d/caihong.conf",
+        "overlay/etc/udev/rules.d/99-caihong-pogo-input.rules",
+        "overlay/etc/udev/rules.d/99-caihong-dma-heap.rules",
+        "overlay/etc/environment.d/10-caihong-powerdevil.conf",
+        "overlay/etc/systemd/journald.conf.d/99-caihong-size.conf",
+        "overlay/etc/NetworkManager/conf.d/35-caihong-wifi-powersave.conf"
+      ],
+      "explicitly_excluded": [
+        "etc/modprobe.d/99-caihong-wifi.conf (hardcodes ieee80211_regdom=US)",
+        "etc/systemd/system/caihong-grow-rootfs.service (forbidden first-boot auto-resize)",
+        "etc/systemd/system/caihong-mark-boot-successful.service (forbidden slot mutation)",
+        "etc/systemd/system/caihong-zram.service (avoid duplicate zram managers)"
+      ]
+    },
+    {
+      "id": "onlymykazari-bluez-512b-hog",
+      "repo": "https://github.com/onlymykazari/caihong-linux-rootfs",
+      "commit": "c053a023a645154eabdebf63fee06e63ad863b35",
+      "upstream_issue": "https://github.com/bluez/bluez/issues/2814",
+      "ubuntu_resolute_bluez_version": "5.85-4",
+      "decision": "system_package_retained_unaffected",
+      "notes": "The 512-byte HoG Report Map truncation was introduced in BlueZ 5.88 when HoG switched to shared/hog + bt_gatt_client. Ubuntu 26.04 resolute ships bluez 5.85-4 (pre-5.88), so system bluez is retained without downgrade or custom deb. Real Bluetooth keyboard HID probing remains hardware NOT_TESTED."
+    },
+    {
+      "id": "onlymykazari-auto-brightness",
+      "repo": "https://github.com/onlymykazari/caihong-linux-rootfs",
+      "commit": "c053a023a645154eabdebf63fee06e63ad863b35",
+      "license": "GPL-2.0-only",
+      "decision": "optional_disabled_by_default",
+      "ported_files": [
+        "overlay/usr/local/sbin/caihong-auto-brightness-opt"
+      ],
+      "notes": "Plasma 6 PowerDevil + iio-sensor-proxy is the single active backlight controller by default. Optional script is disabled by default, unit-tested with fake sensors (clamps, hysteresis, manual pause, missing sensor, screen-off guard)."
+    },
+    {
+      "id": "osilvfe-caihong-toolbox",
+      "repo": "https://github.com/Osilvfe/caihong-toolbox",
+      "commit": "8ff9b1dd9c3ef19d7d3dbf18e652a355fe870a31",
+      "license": "UNSPECIFIED (no LICENSE file in repo root and no license field in pyproject.toml)",
+      "decision": "compatibility_report_only_not_packaged",
+      "ubuntu_resolute_dep_check": {
+        "python3": ">=3.11 satisfied (Ubuntu 26.04 ships Python 3.12+)",
+        "python3-pyside6.qtwidgets": "6.10.2-6ubuntu1 (>=6.8 satisfied)",
+        "python3-gi": "3.56.2-1 (>=3.46 satisfied)"
+      },
+      "notes": "Dependencies are available in Ubuntu 26.04 resolute arm64, but upstream repository lacks an explicit redistribution license; therefore NOT packaged or redistributed in default or optional debs."
+    },
+    {
+      "id": "onlymykazari-linux-deep-sleep-pr1",
+      "repo": "https://github.com/onlymykazari/linux",
+      "pr": "https://github.com/onlymykazari/linux/pull/1",
+      "reference_head": "b941d2ef3df3a98552334fba3299492753cdf523",
+      "merged_commits": [
+        "c4d89a0b71 (mailbox: qcom-ipcc: mask non-wakeup child IRQs on suspend)",
+        "4456ece31d (rpmsg: glink: smem: make interrupt wakeup-capable and drain RX on resume)",
+        "846e73261b (power: supply: qcom-battmgr: refresh supplies on system resume)",
+        "0004501828 (power: supply: sc8547: avoid logging idle PPS cancellations)"
+      ],
+      "license": "GPL-2.0-only",
+      "decision": "isolated_experiment_deferred_not_in_default_kernels",
+      "notes": "Not merged into default control/candidate kernels to preserve R3 kernel reuse and prevent regressions. Short-press screen-off (PowerDevil lock+DPMS) does NOT depend on deep sleep."
+    }
+  ]
+}
