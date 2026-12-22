@@ -329,7 +329,7 @@ def _run_vm_case(
         cmd.extend(["-qmp", f"unix:{qmp_sock},server=on,wait=off"])
 
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     lines: List[str] = []
     hotplugged = False
     hotplug_note = ""
@@ -347,54 +347,83 @@ def _run_vm_case(
 
     import select
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    pending = b""
+
+    def _process_text_line(clean: str) -> None:
+        nonlocal pid1_init_seen, usb_root_selected_line, switch_root_seen
+        nonlocal systemd_pid1_seen, multi_user_reached, login_prompt_seen
+        nonlocal sddm_seen, plasma_seen, usb_kbd_enumerated, fail_closed_line
+        nonlocal hotplugged, hotplug_note, stop_hit
+        if "[caihong-trial-init] PID=1 starting" in clean:
+            pid1_init_seen = True
+        if "verified USB root=" in clean:
+            usb_root_selected_line = clean
+        if "executing switch_root" in clean:
+            switch_root_seen = True
+        if re.search(r"systemd\[1\]:", clean):
+            systemd_pid1_seen = True
+        if "Reached target multi-user.target" in clean or "Reached target Multi-User System" in clean:
+            multi_user_reached = True
+        if "login:" in clean:
+            login_prompt_seen = True
+        if "sddm" in clean.lower():
+            sddm_seen = True
+        if "plasmashell" in clean.lower() or "startplasma" in clean.lower():
+            plasma_seen = True
+        if "QEMU USB Keyboard" in clean or "usb-kbd" in clean or "hid-generic" in clean:
+            usb_kbd_enumerated = True
+        if "FAIL-CLOSED [" in clean and not fail_closed_line:
+            fail_closed_line = clean
+
+        if delayed_usb_disk is not None and qmp_sock and pid1_init_seen and not hotplugged:
+            time.sleep(2.5)
+            hotplugged, hotplug_note = _qmp_hotplug_usb(qmp_sock, delayed_usb_disk)
+
+        if not stop_hit:
+            for pat in stop_patterns:
+                if pat in clean:
+                    stop_hit = pat
+                    break
+
     try:
         while True:
             elapsed = time.monotonic() - t0
             if elapsed >= timeout_secs:
                 break
-            rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+            rlist, _, _ = select.select([fd], [], [], 0.5)
             if rlist:
-                ln = proc.stdout.readline()
-                if not ln:
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
                     if proc.poll() is not None:
                         break
                     continue
-                clean = ln.rstrip("\r\n")
-                lines.append(clean)
-                if "[caihong-trial-init] PID=1 starting" in clean:
-                    pid1_init_seen = True
-                if "verified USB root=" in clean:
-                    usb_root_selected_line = clean
-                if "executing switch_root" in clean:
-                    switch_root_seen = True
-                if re.search(r"systemd\[1\]:", clean):
-                    systemd_pid1_seen = True
-                if "Reached target multi-user.target" in clean or "Reached target Multi-User System" in clean:
-                    multi_user_reached = True
-                if "login:" in clean:
-                    login_prompt_seen = True
-                if "sddm" in clean.lower():
-                    sddm_seen = True
-                if "plasmashell" in clean.lower() or "startplasma" in clean.lower():
-                    plasma_seen = True
-                if "QEMU USB Keyboard" in clean or "usb-kbd" in clean or "hid-generic" in clean:
-                    usb_kbd_enumerated = True
-                if "FAIL-CLOSED [" in clean and not fail_closed_line:
-                    fail_closed_line = clean
-
-                if delayed_usb_disk is not None and qmp_sock and pid1_init_seen and not hotplugged:
-                    time.sleep(2.5)
-                    hotplugged, hotplug_note = _qmp_hotplug_usb(qmp_sock, delayed_usb_disk)
-
-                for pat in stop_patterns:
-                    if pat in clean:
-                        stop_hit = pat
-                        break
+                pending += chunk
+                while b"\n" in pending:
+                    raw_ln, pending = pending.split(b"\n", 1)
+                    clean = raw_ln.decode("utf-8", errors="replace").rstrip("\r")
+                    lines.append(clean)
+                    _process_text_line(clean)
+                # Also inspect partial prompt lines without trailing newline (e.g. 'login: ')
+                if pending:
+                    partial = pending.decode("utf-8", errors="replace").rstrip("\r")
+                    _process_text_line(partial)
                 if stop_hit:
-                    # Give 1s for final lines
+                    if pending:
+                        lines.append(pending.decode("utf-8", errors="replace").rstrip("\r"))
+                        pending = b""
                     time.sleep(1.0)
                     break
             elif proc.poll() is not None:
+                if pending:
+                    clean = pending.decode("utf-8", errors="replace").rstrip("\r")
+                    lines.append(clean)
+                    _process_text_line(clean)
+                    pending = b""
                 break
     finally:
         if proc.poll() is None:
