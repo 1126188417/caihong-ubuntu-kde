@@ -29,8 +29,26 @@ def _make_minimal_arm64_kernel() -> bytes:
 
 
 def _make_minimal_fdt(compat: str) -> bytes:
-    header = struct.pack(">I", 0xD00DFEED) + b"\x00" * 36
-    return header + compat.encode("ascii") + b"\x00"
+    """Build a spec-compliant FDT v17 blob with root /compatible property (passes real fdtget)."""
+    val = compat.encode("ascii") + b"\x00"
+    val_padded = val + b"\x00" * ((-len(val)) % 4)
+    dt_struct = (
+        struct.pack(">I", 1) + b"\x00\x00\x00\x00"
+        + struct.pack(">III", 3, len(val), 0) + val_padded
+        + struct.pack(">II", 2, 9)
+    )
+    dt_strings = b"compatible\x00"
+    mem_rsvmap = b"\x00" * 16
+    off_mem_rsvmap = 40
+    off_dt_struct = off_mem_rsvmap + len(mem_rsvmap)
+    off_dt_strings = off_dt_struct + len(dt_struct)
+    totalsize = off_dt_strings + len(dt_strings)
+    header = struct.pack(
+        ">10I",
+        0xD00DFEED, totalsize, off_dt_struct, off_dt_strings, off_mem_rsvmap,
+        17, 16, 0, len(dt_strings), len(dt_struct),
+    )
+    return header + mem_rsvmap + dt_struct + dt_strings
 
 
 def _build_valid_rootfs_tree(rfs: Path, krel: str, second_ko_krel: str | None = None) -> None:
@@ -250,7 +268,7 @@ class TestVerifyBundleProduction(unittest.TestCase):
             "ap = argparse.ArgumentParser(); ap.add_argument('--boot_img'); ap.add_argument('--out')\n"
             "a = ap.parse_args(); out = pathlib.Path(a.out)\n"
             "k = bytearray(128); k[0x38:0x3C] = b'ARM\\x64'; (out/'kernel').write_bytes(bytes(k))\n"
-            "(out/'dtb').write_bytes(struct.pack('>I', 0xD00DFEED) + b'\\x00'*36 + b'oneplus,caihong\\x00')\n"
+            "(out/'dtb').write_bytes(bytes.fromhex('d00dfeed0000006f0000003800000064000000280000001100000010000000000000000b0000002c0000000000000000000000000000000000000001000000000000000300000010000000006f6e65706c75732c636169686f6e67000000000200000009636f6d70617469626c6500'))\n"
             "print('boot image header version: 2')\n"
             "print('page size: 4096')\n"
             "print('ramdisk size: 0')\n"

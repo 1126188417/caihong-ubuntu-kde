@@ -40,7 +40,7 @@ def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: 
         "ap = argparse.ArgumentParser(); ap.add_argument('--boot_img'); ap.add_argument('--out')\n"
         "a = ap.parse_args(); out = pathlib.Path(a.out)\n"
         "k = bytearray(128); k[0x38:0x3C] = b'ARM\\x64'; (out/'kernel').write_bytes(bytes(k))\n"
-        "(out/'dtb').write_bytes(struct.pack('>I', 0xD00DFEED) + b'\\x00'*36 + b'oneplus,caihong\\x00')\n"
+        "(out/'dtb').write_bytes(bytes.fromhex('d00dfeed0000006f0000003800000064000000280000001100000010000000000000000b0000002c0000000000000000000000000000000000000001000000000000000300000010000000006f6e65706c75732c636169686f6e67000000000200000009636f6d70617469626c6500'))\n"
         "print('boot image header version: 2')\n"
         "print('page size: 4096')\n"
         "print('ramdisk size: 0')\n"
