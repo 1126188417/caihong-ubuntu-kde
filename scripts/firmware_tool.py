@@ -520,12 +520,13 @@ def _run_trial_verifier(
     mk_path: Path,
     report_path: Path,
     phase: str,
+    allow_limited_trial_verify: bool = False,
 ) -> Dict[str, object]:
     """Run verify_trial_candidate.py with explicit strict vs limited-local scope."""
     trial_dir = bundle_dir / "trial-usb"
     has_qemu = bool(_find_tool("qemu-aarch64-static") or _find_tool("qemu-aarch64"))
     bundle_cfg = bundle_dir / "kernel-candidate.config"
-    use_strict = bool(has_qemu and bundle_cfg.is_file())
+    use_strict = bool(has_qemu and bundle_cfg.is_file() and not allow_limited_trial_verify)
 
     cmd = [
         sys.executable,
@@ -662,6 +663,7 @@ def repack_bundle(
     mkbootimg_dir: Optional[Path] = None,
     strict: bool = True,
     inject_early_adsp_fw: bool = False,
+    allow_limited_trial_verify: bool = False,
 ) -> Dict[str, object]:
     bundle_resolved = bundle_dir.resolve()
     out_resolved = ensure_safe_target_root(out_dir)
@@ -732,7 +734,8 @@ def repack_bundle(
         if has_trial_dir:
             assert vt_path is not None
             pre_trial_verify = _run_trial_verifier(
-                vt_path, bundle_resolved, mk_path, tmp / "pre-trial-verify.json", "Pre-repack"
+                vt_path, bundle_resolved, mk_path, tmp / "pre-trial-verify.json", "Pre-repack",
+                allow_limited_trial_verify=allow_limited_trial_verify,
             )
 
         # 2. Decompress and extract install ext4 rootfs
@@ -953,7 +956,8 @@ def repack_bundle(
         if has_trial_dir:
             assert vt_path is not None
             post_trial_verify = _run_trial_verifier(
-                vt_path, out_resolved, mk_path, tmp / "post-trial-verify.json", "Post-repack"
+                vt_path, out_resolved, mk_path, tmp / "post-trial-verify.json", "Post-repack",
+                allow_limited_trial_verify=allow_limited_trial_verify,
             )
 
         post_verify_json = json.loads((post_report_dir / "tests.json").read_text(encoding="utf-8"))
@@ -996,6 +1000,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--verify-trial-py", type=Path, default=None, help="Path to verify_trial_candidate.py (auto-resolved from bundle/script)")
     ap.add_argument("--mkbootimg-dir", type=Path, default=None, help="Path to offline pinned mkbootimg tools dir (auto-resolved from bundle/tools/mkbootimg)")
     ap.add_argument("--inject-early-adsp-fw", action="store_true", help="Local-only hook: stage hash-verified adsp.mbn + adsp_dtb.mbn into trial initramfs & rebuild boot-trial-usb-v2.img")
+    ap.add_argument("--allow-limited-trial-verify", action="store_true", help="Run trial verifier in --limited-local scope (for synthetic non-ARM64 fixtures; never reports STRICT_DELIVERY_PASSED)")
     args = ap.parse_args(argv)
 
     trusted_hashes = load_trusted_hashes(args.hashes)
@@ -1024,6 +1029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mkbootimg_dir=args.mkbootimg_dir,
             strict=True,
             inject_early_adsp_fw=args.inject_early_adsp_fw,
+            allow_limited_trial_verify=args.allow_limited_trial_verify,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res["firmware_import"]["firmware_status"]["strict_ready"]:
