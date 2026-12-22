@@ -198,7 +198,7 @@ def verify_trial_boot_candidate(
             if req_tok not in tokens:
                 raise TrialCandidateError("TRIAL_CMDLINE_MISSING_TOKEN", f"Trial cmdline missing required token '{req_tok}': {cmdline!r}")
 
-        vb.verify_arm64_kernel_magic(unpacked / "kernel")
+        vb.verify_arm64_kernel_magic((unpacked / "kernel").read_bytes())
         vb.verify_dtb_compatible(unpacked / "dtb")
 
         ramdisk = unpacked / "ramdisk"
