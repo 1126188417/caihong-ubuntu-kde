@@ -344,7 +344,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 qemu-user-static zstd xz-utils
+            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 qemu-system-arm qemu-user-static zstd xz-utils
 
       - name: Run offline verification suite
         id: run_verify
@@ -354,6 +354,20 @@ jobs:
             --input in/bundle \
             --kernel-ref in/kernel-candidate \
             --report out/verify-report
+
+      - name: Run isolated ARM64 full-system QEMU VM PID 1 switch_root verification
+        id: run_qemu_vm
+        run: |
+          mkdir -p /tmp/vm-kernel
+          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-signed/linux-image-6.8.0-31-generic_6.8.0-31.31_arm64.deb" -o /tmp/vm-kernel/linux-image.deb
+          echo "7d0168a6ea0ebc7263fed3cce3dc45153ddd4e0e4a4b2737f74f0bd72cbaa292  /tmp/vm-kernel/linux-image.deb" | sha256sum -c -
+          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux/linux-modules-6.8.0-31-generic_6.8.0-31.31_arm64.deb" -o /tmp/vm-kernel/linux-modules.deb
+          echo "9586c56b4c20b61edad5c9d871ef9f83cd1a8575f2d31a589b7f110e60fe1016  /tmp/vm-kernel/linux-modules.deb" | sha256sum -c -
+          python3 scripts/verify_qemu_vm_switch_root.py \
+            --trial-dir in/bundle/trial-usb \
+            --vm-kernel-deb /tmp/vm-kernel/linux-image.deb \
+            --vm-modules-deb /tmp/vm-kernel/linux-modules.deb \
+            --report-out out/verify-report/qemu-vm-switch-root.json
 
       - name: Upload PASSED verification report
         if: success()

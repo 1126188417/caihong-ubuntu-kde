@@ -522,11 +522,10 @@ def _run_trial_verifier(
     phase: str,
     allow_limited_trial_verify: bool = False,
 ) -> Dict[str, object]:
-    """Run verify_trial_candidate.py with explicit strict vs limited-local scope."""
+    """Run verify_trial_candidate.py. Defaults to --strict-delivery (no silent downgrade); --limited-local requires explicit flag."""
     trial_dir = bundle_dir / "trial-usb"
-    has_qemu = bool(_find_tool("qemu-aarch64-static") or _find_tool("qemu-aarch64"))
     bundle_cfg = bundle_dir / "kernel-candidate.config"
-    use_strict = bool(has_qemu and bundle_cfg.is_file() and not allow_limited_trial_verify)
+    use_strict = not allow_limited_trial_verify
 
     cmd = [
         sys.executable,
@@ -553,38 +552,263 @@ def _run_trial_verifier(
     return json.loads(report_path.read_text(encoding="utf-8"))
 
 
+def parse_unpack_bootimg_header(stdout_text: str) -> Dict[str, object]:
+    """Parse AOSP unpack_bootimg.py stdout into normalized header fields (no hardcoded offsets)."""
+    def _m_int(pat: str) -> Optional[int]:
+        m = re.search(pat, stdout_text)
+        return int(m.group(1), 0) if m else None
+
+    def _m_str(pat: str) -> Optional[str]:
+        m = re.search(pat, stdout_text)
+        return m.group(1).strip() if m else None
+
+    hv = _m_int(r"boot image header version:\s*(\d+)")
+    ps = _m_int(r"page size:\s*(\d+)")
+    k_addr = _m_int(r"kernel load address:\s*(0x[0-9a-fA-F]+)")
+    r_addr = _m_int(r"ramdisk load address:\s*(0x[0-9a-fA-F]+)")
+    s_addr = _m_int(r"second bootloader load address:\s*(0x[0-9a-fA-F]+)")
+    t_addr = _m_int(r"kernel tags load address:\s*(0x[0-9a-fA-F]+)")
+    d_addr = _m_int(r"dtb address:\s*(0x[0-9a-fA-F]+)")
+    os_ver = _m_str(r"os version:\s*(.*)")
+    os_pl = _m_str(r"os patch level:\s*(.*)")
+    prod = _m_str(r"product name:\s*(.*)")
+    cmd = _m_str(r"command line args:\s*(.*)")
+    k_sz = _m_int(r"kernel_size:\s*(\d+)")
+    r_sz = _m_int(r"ramdisk size:\s*(\d+)")
+    d_sz = _m_int(r"dtb size:\s*(\d+)")
+
+    missing = [
+        name for name, val in (
+            ("header_version", hv),
+            ("pagesize", ps),
+            ("kernel_load_addr", k_addr),
+            ("ramdisk_load_addr", r_addr),
+            ("second_load_addr", s_addr),
+            ("tags_load_addr", t_addr),
+            ("dtb_addr", d_addr),
+        )
+        if val is None
+    ]
+    if missing:
+        raise RuntimeError(
+            f"BOOT_HEADER_PARSE_INCOMPLETE: unpack_bootimg output missing required layout fields {missing}"
+        )
+
+    return {
+        "header_version": hv,
+        "pagesize": ps,
+        "kernel_load_addr": f"0x{k_addr:08x}",
+        "ramdisk_load_addr": f"0x{r_addr:08x}",
+        "second_load_addr": f"0x{s_addr:08x}",
+        "tags_load_addr": f"0x{t_addr:08x}",
+        "dtb_addr": f"0x{d_addr:08x}",
+        "os_version": None if (not os_ver or os_ver == "None") else os_ver,
+        "os_patch_level": None if (not os_pl or os_pl == "None") else os_pl,
+        "product_name": prod or "",
+        "cmdline": cmd or "",
+        "kernel_size": k_sz,
+        "ramdisk_size": r_sz,
+        "dtb_size": d_sz,
+    }
+
+
+def inspect_boot_image_layout(boot_img: Path, mk_path: Path, out_dir: Path) -> Dict[str, object]:
+    """Unpack a boot image using pinned unpack_bootimg.py and return header fields + component sizes/hashes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, str(mk_path / "unpack_bootimg.py"), "--boot_img", str(boot_img), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"unpack_bootimg.py failed on {boot_img}: {proc.stderr.strip()}")
+    hdr = parse_unpack_bootimg_header(proc.stdout)
+    kernel_p = out_dir / "kernel"
+    dtb_p = out_dir / "dtb"
+    ramdisk_p = out_dir / "ramdisk"
+    hdr["boot_bytes"] = boot_img.stat().st_size
+    hdr["boot_sha256"] = sha256_file(boot_img)
+    hdr["kernel_bytes"] = kernel_p.stat().st_size if kernel_p.is_file() else 0
+    hdr["kernel_sha256"] = sha256_file(kernel_p) if kernel_p.is_file() else None
+    hdr["dtb_bytes"] = dtb_p.stat().st_size if dtb_p.is_file() else 0
+    hdr["dtb_sha256"] = sha256_file(dtb_p) if dtb_p.is_file() else None
+    hdr["ramdisk_bytes"] = ramdisk_p.stat().st_size if ramdisk_p.is_file() else 0
+    hdr["ramdisk_sha256"] = sha256_file(ramdisk_p) if ramdisk_p.is_file() else None
+    return hdr
+
+
+def verify_boot_repack_preserved(before: Dict[str, object], after: Dict[str, object]) -> Dict[str, object]:
+    """Verify every non-ramdisk header field, kernel, and DTB are preserved identically after repack."""
+    preserved_fields = (
+        "header_version",
+        "pagesize",
+        "kernel_load_addr",
+        "ramdisk_load_addr",
+        "second_load_addr",
+        "tags_load_addr",
+        "dtb_addr",
+        "os_version",
+        "os_patch_level",
+        "product_name",
+        "cmdline",
+        "kernel_bytes",
+        "kernel_sha256",
+        "dtb_bytes",
+        "dtb_sha256",
+    )
+    diffs = []
+    field_comparison = {}
+    for f in preserved_fields:
+        bval = before.get(f)
+        aval = after.get(f)
+        match = (bval == aval)
+        field_comparison[f] = {"before": bval, "after": aval, "preserved": match}
+        if not match:
+            diffs.append({"field": f, "before": bval, "after": aval})
+
+    result = {
+        "preserved": len(diffs) == 0,
+        "non_ramdisk_diffs": diffs,
+        "field_comparison": field_comparison,
+        "ramdisk_before": {"bytes": before.get("ramdisk_bytes"), "sha256": before.get("ramdisk_sha256")},
+        "ramdisk_after": {"bytes": after.get("ramdisk_bytes"), "sha256": after.get("ramdisk_sha256")},
+        "boot_before": {"bytes": before.get("boot_bytes"), "sha256": before.get("boot_sha256")},
+        "boot_after": {"bytes": after.get("boot_bytes"), "sha256": after.get("boot_sha256")},
+    }
+    if diffs:
+        raise RuntimeError(
+            f"BOOT_LAYOUT_MISMATCH: Repacked boot image altered non-ramdisk fields: {json.dumps(diffs, ensure_ascii=False)}"
+        )
+    return result
+
+
+def _extract_adsp_module_closure(
+    rootfs_stage: Optional[Path],
+    krel: Optional[str],
+    ir_stage: Path,
+    target_mod: str = "qcom_q6v5_pas",
+) -> Dict[str, object]:
+    """Extract minimal transitive .ko* dependency closure for qcom_q6v5_pas from the same-kernel rootfs."""
+    if not rootfs_stage or not krel:
+        return {"extracted": False, "reason": "rootfs_stage or kernel_release unavailable", "closure": []}
+
+    mod_src_root = None
+    for cand in (rootfs_stage / "usr/lib/modules" / krel, rootfs_stage / "lib/modules" / krel):
+        if (cand / "modules.dep").is_file():
+            mod_src_root = cand
+            break
+    if not mod_src_root:
+        return {"extracted": False, "reason": f"modules.dep not found in rootfs for {krel}", "closure": []}
+
+    dep_file = mod_src_root / "modules.dep"
+    dep_map: Dict[str, List[str]] = {}
+    stem_to_rel: Dict[str, str] = {}
+    for ln in dep_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ":" not in ln:
+            continue
+        lhs, rhs = ln.split(":", 1)
+        lhs = lhs.strip()
+        deps = [d.strip() for d in rhs.split() if d.strip()]
+        dep_map[lhs] = deps
+        stem = Path(lhs).name.split(".ko", 1)[0]
+        stem_to_rel[stem] = lhs
+        stem_to_rel[stem.replace("-", "_")] = lhs
+        stem_to_rel[stem.replace("_", "-")] = lhs
+
+    root_rel = stem_to_rel.get(target_mod) or stem_to_rel.get(target_mod.replace("-", "_"))
+    if not root_rel:
+        return {"extracted": False, "reason": f"{target_mod} not present in {krel}/modules.dep", "closure": []}
+
+    closure: List[str] = []
+    seen = set()
+    stack = [root_rel]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        closure.append(cur)
+        for d in dep_map.get(cur, []):
+            stack.append(d)
+
+    missing = [r for r in closure if not (mod_src_root / r).is_file()]
+    if missing:
+        return {"extracted": False, "reason": f"missing module files: {missing}", "closure": closure, "missing": missing}
+
+    ir_mod_root = ir_stage / "lib/modules" / krel
+    ir_mod_root.mkdir(parents=True, exist_ok=True)
+    for rel in closure:
+        dst = ir_mod_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mod_src_root / rel, dst)
+
+    # Write minimal modules.dep containing exact entries for closure
+    dep_lines = [f"{r}: {' '.join(dep_map.get(r, []))}".rstrip() for r in closure]
+    (ir_mod_root / "modules.dep").write_text("\n".join(dep_lines) + "\n", encoding="utf-8")
+    for meta_name in ("modules.order", "modules.builtin", "modules.builtin.modinfo", "modules.alias"):
+        if (mod_src_root / meta_name).is_file():
+            shutil.copy2(mod_src_root / meta_name, ir_mod_root / meta_name)
+
+    mod_list_p = ir_stage / "etc/trial-initramfs-modules.list"
+    existing = [ln.strip() for ln in mod_list_p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")] if mod_list_p.is_file() else []
+    if target_mod not in existing:
+        existing.append(target_mod)
+    mod_list_p.parent.mkdir(parents=True, exist_ok=True)
+    mod_list_p.write_text("\n".join(existing) + "\n", encoding="utf-8")
+
+    return {
+        "extracted": True,
+        "target_module": target_mod,
+        "kernel_release": krel,
+        "closure_count": len(closure),
+        "closure": closure,
+    }
+
+
 def _stage_early_adsp_firmware_in_trial_boot(
     out_trial_dir: Path,
     source_dir: Path,
     trusted_hashes: Dict[str, str],
     mk_path: Path,
     tmp: Path,
+    rootfs_stage: Optional[Path] = None,
+    krel: Optional[str] = None,
+    fw_rels: Optional[Tuple[str, ...]] = None,
 ) -> Dict[str, object]:
-    """Local-only hook: stage hash-verified adsp.mbn + adsp_dtb.mbn into trial initramfs & rebuild boot image."""
+    """Local-only hook: stage hash-verified ADSP firmware (+ minimal qcom_q6v5_pas closure if present) into trial initramfs & rebuild boot image preserving exact header v2 layout."""
     cpio_bin = _find_tool("cpio")
     if not cpio_bin:
         raise RuntimeError("cpio is required for --inject-early-adsp-fw")
 
-    verified_files: Dict[str, Tuple[Path, str]] = {}
-    for rel_str in EARLY_ADSP_FW_RELS:
+    target_fw_rels = fw_rels or EARLY_ADSP_FW_RELS
+    verified_files: Dict[str, Tuple[Path, str, int]] = {}
+    for rel_str in target_fw_rels:
         rel = safe_rel_path(rel_str)
         src = safe_source_file(source_dir, rel)
         if src is None:
             raise StrictFirmwareAcceptanceError(f"Missing required early ADSP firmware for --inject-early-adsp-fw: {rel_str}")
+        size = src.stat().st_size
+        if size <= 0:
+            raise StrictFirmwareAcceptanceError(f"Early ADSP firmware file is empty (0 bytes): {rel_str}")
         expected = trusted_hashes.get(rel_str)
         if not expected:
             raise StrictFirmwareAcceptanceError(f"Missing trusted SHA256 hash for early ADSP firmware: {rel_str}")
         actual = sha256_file(src)
         if actual != expected.lower():
             raise StrictFirmwareAcceptanceError(f"SHA256 mismatch for early ADSP firmware {rel_str}: got {actual}, expected {expected}")
-        verified_files[rel_str] = (src, actual)
+        verified_files[rel_str] = (src, actual, size)
 
     cpio_zst = out_trial_dir / "initramfs-trial-usb.cpio.zst"
     boot_img = out_trial_dir / "boot-trial-usb-v2.img"
     if not cpio_zst.is_file() or not boot_img.is_file():
         raise FileNotFoundError(f"Trial initramfs or boot image missing in {out_trial_dir}")
 
-    # 1. Unpack initramfs, stage verified ADSP firmware, repack cpio.zst
+    # 1. Inspect original boot image header & components BEFORE modifying anything
+    boot_before_dir = tmp / "boot-adsp-before"
+    before_layout = inspect_boot_image_layout(boot_img, mk_path, boot_before_dir)
+
+    # 2. Unpack initramfs, stage verified ADSP firmware (+ optional minimal qcom_q6v5_pas closure), repack cpio.zst
     ir_stage = tmp / "ir-adsp-stage"
     ir_stage.mkdir()
     raw_cpio = tmp / "ir-in.cpio"
@@ -593,11 +817,13 @@ def _stage_early_adsp_firmware_in_trial_boot(
         subprocess.run([cpio_bin, "-id", "--no-absolute-filenames"], stdin=fh, cwd=str(ir_stage), check=True, capture_output=True)
 
     fw_root = ir_stage / "lib/firmware"
-    for rel_str, (src, _) in verified_files.items():
+    for rel_str, (src, _, _) in verified_files.items():
         dest = fw_root / rel_str
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
         os.chmod(dest, 0o644)
+
+    adsp_mod_closure = _extract_adsp_module_closure(rootfs_stage, krel, ir_stage, target_mod="qcom_q6v5_pas")
 
     new_cpio = tmp / "ir-out.cpio"
     rel_list = subprocess.check_output(["find", ".", "-mindepth", "1"], cwd=str(ir_stage), text=True)
@@ -612,45 +838,48 @@ def _stage_early_adsp_firmware_in_trial_boot(
         )
     subprocess.run(["zstd", "-T0", "-9", "-f", str(new_cpio), "-o", str(cpio_zst)], check=True, capture_output=True)
 
-    # 2. Unpack existing trial boot image and rebuild with updated ramdisk using local pinned mkbootimg.py
-    boot_unpacked = tmp / "boot-adsp-unpacked"
-    boot_unpacked.mkdir()
-    up_proc = subprocess.run(
-        [sys.executable, str(mk_path / "unpack_bootimg.py"), "--boot_img", str(boot_img), "--out", str(boot_unpacked)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    m_cmd = re.search(r"command line args:\s*(.*)", up_proc.stdout)
-    cmdline = m_cmd.group(1).strip() if m_cmd else ""
-    subprocess.run(
-        [
-            sys.executable,
-            str(mk_path / "mkbootimg.py"),
-            "--header_version", "2",
-            "--kernel", str(boot_unpacked / "kernel"),
-            "--ramdisk", str(cpio_zst),
-            "--dtb", str(boot_unpacked / "dtb"),
-            "--cmdline", cmdline,
-            "--pagesize", "4096",
-            "--base", "0x00000000",
-            "--kernel_offset", "0x00008000",
-            "--ramdisk_offset", "0x01000000",
-            "--tags_offset", "0x00000100",
-            "--dtb_offset", "0x01f00000",
-            "--output", str(boot_img),
-        ],
-        check=True,
-        capture_output=True,
-    )
+    # 3. Rebuild boot image using EXACT extracted original layout parameters (zero hardcoded offsets!)
+    mk_cmd = [
+        sys.executable,
+        str(mk_path / "mkbootimg.py"),
+        "--header_version", str(before_layout["header_version"]),
+        "--pagesize", str(before_layout["pagesize"]),
+        "--base", "0x00000000",
+        "--kernel_offset", str(before_layout["kernel_load_addr"]),
+        "--ramdisk_offset", str(before_layout["ramdisk_load_addr"]),
+        "--second_offset", str(before_layout["second_load_addr"]),
+        "--tags_offset", str(before_layout["tags_load_addr"]),
+        "--dtb_offset", str(before_layout["dtb_addr"]),
+        "--kernel", str(boot_before_dir / "kernel"),
+        "--ramdisk", str(cpio_zst),
+        "--dtb", str(boot_before_dir / "dtb"),
+        "--cmdline", str(before_layout["cmdline"]),
+        "--output", str(boot_img),
+    ]
+    if before_layout.get("product_name"):
+        mk_cmd.extend(["--board", str(before_layout["product_name"])])
+    if before_layout.get("os_version"):
+        mk_cmd.extend(["--os_version", str(before_layout["os_version"])])
+    if before_layout.get("os_patch_level"):
+        mk_cmd.extend(["--os_patch_level", str(before_layout["os_patch_level"])])
+
+    subprocess.run(mk_cmd, check=True, capture_output=True)
+
+    # 4. Independently unpack & verify EVERY non-ramdisk field is preserved identically
+    boot_after_dir = tmp / "boot-adsp-after"
+    after_layout = inspect_boot_image_layout(boot_img, mk_path, boot_after_dir)
+    layout_diff = verify_boot_repack_preserved(before_layout, after_layout)
 
     return {
         "staged": True,
-        "files": {k: v[1] for k, v in verified_files.items()},
+        "files": {k: {"sha256": v[1], "bytes": v[2]} for k, v in verified_files.items()},
+        "adsp_module_closure": adsp_mod_closure,
+        "new_initramfs_bytes": cpio_zst.stat().st_size,
         "new_initramfs_sha256": sha256_file(cpio_zst),
+        "new_trial_boot_bytes": boot_img.stat().st_size,
         "new_trial_boot_sha256": sha256_file(boot_img),
+        "boot_layout_verification": layout_diff,
     }
-
 
 def repack_bundle(
     bundle_dir: Path,
@@ -857,14 +1086,26 @@ def repack_bundle(
             early_adsp_report: Dict[str, object] = {"staged": False}
             if inject_early_adsp_fw:
                 early_adsp_report = _stage_early_adsp_firmware_in_trial_boot(
-                    out_resolved / "trial-usb", source_dir, expected_hashes or {}, mk_path, tmp
+                    out_resolved / "trial-usb",
+                    source_dir,
+                    expected_hashes or {},
+                    mk_path,
+                    tmp,
+                    rootfs_stage=t_stage,
+                    krel=t_manifest.get("kernel_release"),
                 )
-                t_manifest["initramfs_sha256"] = early_adsp_report["new_initramfs_sha256"]
                 t_manifest["early_adsp_firmware_staged"] = True
 
             trial_raw_bytes_out = t_raw_out.stat().st_size
             t_zst_out = out_resolved / "trial-usb" / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
             subprocess.run(["zstd", "-T0", "-9", "-f", str(t_raw_out), "-o", str(t_zst_out)], check=True, capture_output=True)
+            t_boot_out = out_resolved / "trial-usb" / "boot-trial-usb-v2.img"
+            t_cpio_out = out_resolved / "trial-usb" / "initramfs-trial-usb.cpio.zst"
+            t_manifest["boot_image_bytes"] = t_boot_out.stat().st_size
+            t_manifest["boot_image_sha256"] = sha256_file(t_boot_out)
+            t_manifest["initramfs_bytes"] = t_cpio_out.stat().st_size
+            t_manifest["initramfs_sha256"] = sha256_file(t_cpio_out)
+            t_manifest["trial_rootfs_raw_bytes"] = trial_raw_bytes_out
             t_manifest["trial_rootfs_bytes"] = t_zst_out.stat().st_size
             t_manifest["trial_rootfs_sha256"] = sha256_file(t_zst_out)
             t_manifest["firmware_strict_ready"] = t_fw_status["strict_ready"]
@@ -896,6 +1137,9 @@ def repack_bundle(
         orig_manifest["ext4_raw_bytes"] = new_raw.stat().st_size
         if trial_raw_bytes_out is not None:
             orig_manifest["trial_rootfs_raw_bytes"] = trial_raw_bytes_out
+            orig_manifest["trial_boot_image_sha256"] = t_manifest["boot_image_sha256"]
+            orig_manifest["trial_initramfs_sha256"] = t_manifest["initramfs_sha256"]
+            orig_manifest["trial_rootfs_sha256"] = t_manifest["trial_rootfs_sha256"]
         orig_manifest["firmware_missing_count"] = fw_status["missing_count"]
         orig_manifest["firmware_missing_required_count"] = fw_status["missing_required_count"]
         orig_manifest["firmware_verified_required_count"] = fw_status["verified_required_count"]

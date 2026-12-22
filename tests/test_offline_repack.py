@@ -446,33 +446,60 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Update stub mkbootimg.py & unpack_bootimg.py so they handle both install boot and trial boot (including repack)
+        # Update stub mkbootimg.py & unpack_bootimg.py so they faithfully serialize & inspect header v2 offsets
         (bundle_dir / "tools/mkbootimg/mkbootimg.py").write_text(
-            "#!/usr/bin/env python3\nimport argparse, pathlib, shutil\n"
+            "#!/usr/bin/env python3\nimport argparse, json, pathlib\n"
             "ap = argparse.ArgumentParser()\n"
-            "for a in ('--header_version','--kernel','--ramdisk','--dtb','--cmdline','--pagesize','--base','--kernel_offset','--ramdisk_offset','--tags_offset','--dtb_offset','--output'):\n"
-            "    ap.add_argument(a)\n"
+            "for a in ('--header_version','--kernel','--ramdisk','--dtb','--cmdline','--pagesize','--base','--kernel_offset','--ramdisk_offset','--second_offset','--tags_offset','--dtb_offset','--board','--os_version','--os_patch_level','--output'):\n"
+            "    ap.add_argument(a, default='')\n"
             "args = ap.parse_args()\n"
-            "out = pathlib.Path(args.output)\n"
-            "out.write_bytes(b'ANDROID!REPACKED' + pathlib.Path(args.ramdisk).read_bytes())\n",
+            "meta = json.dumps({'hv': args.header_version, 'ps': args.pagesize, 'k': args.kernel_offset, 'r': args.ramdisk_offset, 's': args.second_offset or '0x00f00000', 't': args.tags_offset, 'd': args.dtb_offset, 'cmd': args.cmdline}).encode()\n"
+            "pathlib.Path(args.output).write_bytes(b'ANDROID!HDR2:' + str(len(meta)).encode() + b':' + meta + pathlib.Path(args.ramdisk).read_bytes())\n",
             encoding="utf-8",
         )
         (bundle_dir / "tools/mkbootimg/unpack_bootimg.py").write_text(
-            f"#!/usr/bin/env python3\nimport argparse, pathlib, shutil\n"
+            f"#!/usr/bin/env python3\nimport argparse, json, pathlib, shutil\n"
             f"ap = argparse.ArgumentParser(); ap.add_argument('--boot_img'); ap.add_argument('--out')\n"
             f"a = ap.parse_args(); out = pathlib.Path(a.out); bi = pathlib.Path(a.boot_img)\n"
             f"k = bytearray(128); k[0x38:0x3C] = b'ARM\\x64'; (out/'kernel').write_bytes(bytes(k))\n"
             f"(out/'dtb').write_bytes(bytes.fromhex('d00dfeed0000006f0000003800000064000000280000001100000010000000000000000b0000002c0000000000000000000000000000000000000001000000000000000300000010000000006f6e65706c75732c636169686f6e67000000000200000009636f6d70617469626c6500'))\n"
-            f"if 'trial' in bi.name:\n"
-            f"    raw = bi.read_bytes()\n"
-            f"    if raw.startswith(b'ANDROID!REPACKED'):\n"
-            f"        (out/'ramdisk').write_bytes(raw[len(b'ANDROID!REPACKED'):])\n"
-            f"    else:\n"
-            f"        shutil.copy2(bi.parent / 'initramfs-trial-usb.cpio.zst', out/'ramdisk')\n"
-            f"    print('boot image header version: 2')\n"
-            f"    print('page size: 4096')\n"
+            f"raw = bi.read_bytes()\n"
+            f"if raw.startswith(b'ANDROID!HDR2:'):\n"
+            f"    rest = raw[len(b'ANDROID!HDR2:'):]\n"
+            f"    ln_s, tail = rest.split(b':', 1)\n"
+            f"    mlen = int(ln_s)\n"
+            f"    meta = json.loads(tail[:mlen].decode())\n"
+            f"    (out/'ramdisk').write_bytes(tail[mlen:])\n"
+            f"    print('kernel_size: 128')\n"
+            f"    print('kernel load address:', meta['k'])\n"
             f"    print('ramdisk size:', (out/'ramdisk').stat().st_size)\n"
+            f"    print('ramdisk load address:', meta['r'])\n"
+            f"    print('second bootloader load address:', meta['s'])\n"
+            f"    print('kernel tags load address:', meta['t'])\n"
+            f"    print('page size:', meta['ps'])\n"
+            f"    print('os version: None')\n"
+            f"    print('os patch level: None')\n"
+            f"    print('boot image header version:', meta['hv'])\n"
+            f"    print('product name: ')\n"
+            f"    print('command line args:', meta['cmd'])\n"
+            f"    print('dtb size:', (out/'dtb').stat().st_size)\n"
+            f"    print('dtb address:', meta['d'])\n"
+            f"elif 'trial' in bi.name:\n"
+            f"    shutil.copy2(bi.parent / 'initramfs-trial-usb.cpio.zst', out/'ramdisk')\n"
+            f"    print('kernel_size: 128')\n"
+            f"    print('kernel load address: 0x00008000')\n"
+            f"    print('ramdisk size:', (out/'ramdisk').stat().st_size)\n"
+            f"    print('ramdisk load address: 0x01000000')\n"
+            f"    print('second bootloader load address: 0x00f00000')\n"
+            f"    print('kernel tags load address: 0x00000100')\n"
+            f"    print('page size: 4096')\n"
+            f"    print('os version: None')\n"
+            f"    print('os patch level: None')\n"
+            f"    print('boot image header version: 2')\n"
+            f"    print('product name: ')\n"
             f"    print('command line args: console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={trial_uuid} systemd.gpt_auto=0 rd.fstab=0')\n"
+            f"    print('dtb size:', (out/'dtb').stat().st_size)\n"
+            f"    print('dtb address: 0x0000000004000000')\n"
             f"else:\n"
             f"    print('boot image header version: 2')\n"
             f"    print('page size: 4096')\n"
@@ -634,6 +661,63 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         fields = {d["field"] for d in res["diffs"]}
         self.assertIn("mode", fields)
         self.assertIn("symlink_target", fields)
+
+
+    def test_11_r7_p0_boot_repack_preserves_exact_dtb_second_offsets_and_rejects_altered_dtb(self):
+        """R7 P0: Early ADSP boot repack preserves dtb_addr=0x04000000 & second_load_addr=0x00f00000, refreshes all manifest fields, and rejects altered dtb_addr."""
+        dual_bundle = self.root / "dual_r7_layout"
+        shutil.copytree(self.bundle, dual_bundle)
+        self._attach_paired_trial_artifacts(dual_bundle)
+
+        out_bundle = self.root / "dual_r7_layout_out"
+        proc = subprocess.run(
+            [
+                sys.executable, str(dual_bundle / "firmware_tool.py"),
+                "--repack-bundle", "--strict", "--inject-early-adsp-fw", "--allow-limited-trial-verify",
+                "--bundle", str(dual_bundle), "--source", str(self.fw_src),
+                "--out", str(out_bundle), "--hashes", str(self.hashes_file),
+            ],
+            cwd=str(self.root), env=self._env_with_tools(), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"STDERR:\n{proc.stderr}")
+        rep = json.loads((out_bundle / "repack-verify-report.json").read_text(encoding="utf-8"))
+        blv = rep["trial_rootfs_sync"]["early_adsp_firmware"]["boot_layout_verification"]
+        self.assertTrue(blv["preserved"])
+        self.assertEqual(blv["field_comparison"]["dtb_addr"]["after"], "0x04000000")
+        self.assertEqual(blv["field_comparison"]["second_load_addr"]["after"], "0x00f00000")
+
+        # Verify ALL trial manifest fields refreshed
+        tman = json.loads((out_bundle / "trial-usb/trial-initramfs-manifest.json").read_text(encoding="utf-8"))
+        for k in ("boot_image_bytes", "boot_image_sha256", "initramfs_bytes", "initramfs_sha256", "trial_rootfs_raw_bytes", "trial_rootfs_bytes", "trial_rootfs_sha256"):
+            self.assertIn(k, tman)
+        self.assertEqual(tman["boot_image_sha256"], ft.sha256_file(out_bundle / "trial-usb/boot-trial-usb-v2.img"))
+        self.assertEqual(tman["initramfs_sha256"], ft.sha256_file(out_bundle / "trial-usb/initramfs-trial-usb.cpio.zst"))
+
+        # Negative: verify_boot_repack_preserved MUST reject altered dtb_addr=0x01f00000
+        before = {"header_version": 2, "pagesize": 4096, "kernel_load_addr": "0x00008000", "ramdisk_load_addr": "0x01000000", "second_load_addr": "0x00f00000", "tags_load_addr": "0x00000100", "dtb_addr": "0x04000000", "os_version": None, "os_patch_level": None, "product_name": "", "cmdline": "ro", "kernel_bytes": 128, "kernel_sha256": "a", "dtb_bytes": 111, "dtb_sha256": "b"}
+        bad_after = dict(before, dtb_addr="0x01f00000")
+        with self.assertRaises(RuntimeError) as ctx:
+            ft.verify_boot_repack_preserved(before, bad_after)
+        self.assertIn("BOOT_LAYOUT_MISMATCH", str(ctx.exception))
+
+    def test_12_r7_p1_repack_never_silently_downgrades_to_limited_local_without_explicit_flag(self):
+        """R7 P1: firmware_tool.py MUST fail closed in strict mode if QEMU/AArch64 evidence is missing unless --allow-limited-trial-verify is explicitly requested."""
+        dual_bundle = self.root / "dual_r7_no_downgrade"
+        shutil.copytree(self.bundle, dual_bundle)
+        self._attach_paired_trial_artifacts(dual_bundle)
+
+        out_bundle = self.root / "dual_r7_no_downgrade_out"
+        proc = subprocess.run(
+            [
+                sys.executable, str(dual_bundle / "firmware_tool.py"),
+                "--repack-bundle", "--strict",
+                "--bundle", str(dual_bundle), "--source", str(self.fw_src),
+                "--out", str(out_bundle), "--hashes", str(self.hashes_file),
+            ],
+            cwd=str(self.root), env=self._env_with_tools(), capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("STRICT_DELIVERY_EVIDENCE_MISSING", proc.stderr)
 
 
 if __name__ == "__main__":

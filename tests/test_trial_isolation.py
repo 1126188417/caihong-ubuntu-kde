@@ -683,5 +683,68 @@ class TestTrialUSBIsolation(unittest.TestCase):
         self.assertIn("MODPROBE_OK phy-qcom-qmp-usb", log_f.read_text(encoding="utf-8"))
         self.assertIn("FAIL-CLOSED [USB_NOT_FOUND]", pe.stderr)
 
+    def test_r7_p0_init_reads_proc_osrelease_without_krel_override_or_host_path(self):
+        """R7 P0: /init resolves kernel release from /proc/sys/kernel/osrelease with NO TRIAL_KREL and isolated PATH (no host uname)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc_d = root / "proc"
+            (proc_d / "sys/kernel").mkdir(parents=True)
+            krel = "7.3.0-caihong-candidate-r7test"
+            (proc_d / "sys/kernel/osrelease").write_text(krel + "\n", encoding="utf-8")
+            (proc_d / "cmdline").write_text(
+                "console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n",
+                encoding="utf-8",
+            )
+            mod_root = root / "lib/modules"
+            (mod_root / krel).mkdir(parents=True)
+            (mod_root / krel / "modules.dep").write_text("kernel/drivers/remoteproc/qcom_q6v5_pas.ko:\n", encoding="utf-8")
+            mod_list = root / "etc/trial-initramfs-modules.list"
+            mod_list.parent.mkdir(parents=True)
+            mod_list.write_text("qcom_q6v5_pas\n", encoding="utf-8")
+
+            # Minimal isolated bin dir WITHOUT uname!
+            iso_bin = root / "iso_bin"
+            iso_bin.mkdir()
+            for tool in ("sh", "awk", "grep", "cat", "mkdir", "sleep"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, iso_bin / tool)
+            modprobe_log = root / "modprobe.log"
+            mp_shim = iso_bin / "modprobe"
+            mp_shim.write_text(f"#!/bin/sh\necho \"MODPROBE $*\" >> {modprobe_log}\nexit 0\n", encoding="utf-8")
+            mp_shim.chmod(0o755)
+            # Dummy stubs for blkid/mount/umount/switch_root/python3 (we expect USB_NOT_FOUND AFTER modprobe succeeds!)
+            for stub in ("blkid", "mount", "umount", "switch_root"):
+                s = iso_bin / stub
+                s.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                s.chmod(0o755)
+            os.symlink(sys.executable, iso_bin / "python3")
+
+            env = {
+                "PATH": str(iso_bin),
+                "TRIAL_PATH": str(iso_bin),
+                "TRIAL_TEST_MODE": "1",
+                "TRIAL_PROC_ROOT": str(proc_d),
+                "TRIAL_SYSFS_ROOT": str(root / "sys"),
+                "TRIAL_DEV_ROOT": str(root / "dev"),
+                "TRIAL_NEWROOT": str(root / "newroot"),
+                "TRIAL_GUARD_BIN": str(REPO_ROOT / "scripts/trial_usb_guard.py"),
+                "TRIAL_MODULES_LIST": str(mod_list),
+                "TRIAL_MODULES_ROOT": str(mod_root),
+                "TRIAL_MAX_WAIT": "1",
+                "TRIAL_SLEEP_SECS": "0",
+                "TRIAL_ERR_LOG": str(root / "err.log"),
+            }
+            # Deliberately NO TRIAL_KREL and NO uname in PATH!
+            proc = subprocess.run(
+                [str(iso_bin / "sh"), str(REPO_ROOT / "trial-usb/initramfs-trial-usb-init.sh")],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotIn("MODULES_DEP_MISSING", proc.stderr)
+            self.assertIn("USB_NOT_FOUND", proc.stderr)
+            self.assertTrue(modprobe_log.is_file())
+            self.assertIn("MODPROBE qcom_q6v5_pas", modprobe_log.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -319,5 +319,130 @@ class TestTrialCandidateVerifier(unittest.TestCase):
         self.assertTrue(bs["potential_bootstrap_cycle"])
 
 
+    def test_r7_p0_exact_case_adsp_firmware_rejects_lowercase_empty_and_duplicate_masking(self):
+        """R7 P0: Exact DTB firmware-name case check rejects lowercase oneplus, empty 0-byte files, and duplicate-case masking."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Lowercase oneplus -> MUST NOT pass
+            lo = root / "lib/firmware/qcom/sm8650/oneplus/caihong"
+            lo.mkdir(parents=True)
+            (lo / "adsp.mbn").write_bytes(b"dummy")
+            res_lo = vtc._check_exact_case_file(root / "lib/firmware", "qcom/sm8650/Oneplus/caihong/adsp.mbn")
+            self.assertFalse(res_lo["present"])
+
+            # Empty 0-byte exact-case file -> MUST NOT pass
+            root2 = Path(td) / "r2"
+            hi = root2 / "lib/firmware/qcom/sm8650/Oneplus/caihong"
+            hi.mkdir(parents=True)
+            (hi / "adsp.mbn").write_bytes(b"")
+            res_empty = vtc._check_exact_case_file(root2 / "lib/firmware", "qcom/sm8650/Oneplus/caihong/adsp.mbn")
+            self.assertFalse(res_empty["present"])
+            self.assertEqual(res_empty["reason"], "empty_file_0_bytes")
+
+            # Valid non-empty exact-case file -> passes
+            (hi / "adsp.mbn").write_bytes(b"valid-synthetic-adsp")
+            res_ok = vtc._check_exact_case_file(root2 / "lib/firmware", "qcom/sm8650/Oneplus/caihong/adsp.mbn")
+            self.assertTrue(res_ok["present"])
+
+            # Duplicate-case sibling (both oneplus and Oneplus) -> MUST reject masking
+            (root2 / "lib/firmware/qcom/sm8650/oneplus/caihong").mkdir(parents=True)
+            res_dup = vtc._check_exact_case_file(root2 / "lib/firmware", "qcom/sm8650/Oneplus/caihong/adsp.mbn")
+            self.assertFalse(res_dup["present"])
+            self.assertTrue(res_dup["duplicate_case_masking"])
+
+    def test_r7_p1_fdt_parser_multivalue_disabled_parent_and_ucsi_glink_blocker(self):
+        """R7 P1: FDT binary parser splits multi-value compatible, propagates disabled parent status, blocks UCSI/PMIC_GLINK=n, and rejects unrelated module substitution."""
+        import struct as _st
+
+        def _align4(b: bytes) -> bytes:
+            pad = (-len(b)) & 3
+            return b + b"\x00" * pad
+
+        def _build_test_dtb(parent_status: str = "okay") -> bytes:
+            strings = b""
+            s_off = {}
+            def _s(name: str) -> int:
+                nonlocal strings
+                if name not in s_off:
+                    s_off[name] = len(strings)
+                    strings += name.encode() + b"\x00"
+                return s_off[name]
+
+            def _prop(name: str, val: bytes) -> bytes:
+                return _st.pack(">III", 3, len(val), _s(name)) + _align4(val)
+
+            def _begin(name: str) -> bytes:
+                return _st.pack(">I", 1) + _align4(name.encode() + b"\x00")
+
+            end_node = _st.pack(">I", 2)
+            body = (
+                _begin("") + _prop("compatible", b"oneplus,caihong\x00qcom,sm8650\x00")
+                + _begin("soc@0") + _prop("status", parent_status.encode() + b"\x00")
+                + _begin("usb@a600000") + _prop("compatible", b"qcom,sm8650-dwc3\x00qcom,snps-dwc3\x00") + _prop("usb-role-switch", b"") + end_node
+                + _begin("remoteproc@6800000") + _prop("compatible", b"qcom,sm8650-adsp-pas\x00") + _prop("firmware-name", b"qcom/sm8650/Oneplus/caihong/adsp.mbn\x00qcom/sm8650/Oneplus/caihong/adsp_dtb.mbn\x00") + end_node
+                + end_node
+                + end_node
+                + _st.pack(">I", 9)
+            )
+            off_rsv = 40
+            rsv = b"\x00" * 16
+            off_struct = off_rsv + len(rsv)
+            off_strings = off_struct + len(body)
+            total = off_strings + len(strings)
+            hdr = _st.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, off_rsv, 17, 16, 0, len(strings), len(body))
+            return hdr + rsv + body + strings
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dtb_ok = root / "ok.dtb"
+            dtb_ok.write_bytes(_build_test_dtb("okay"))
+            parsed_ok = vtc.parse_fdt_binary(dtb_ok)
+            self.assertIn("qcom,sm8650-dwc3", parsed_ok["enabled_compatibles"])
+            self.assertIn("qcom,snps-dwc3", parsed_ok["enabled_compatibles"])
+            self.assertEqual(parsed_ok["enabled_compatibles"]["qcom,sm8650-dwc3"], ["/soc@0/usb@a600000"])
+            self.assertEqual(parsed_ok["adsp_firmware_names"], ["qcom/sm8650/Oneplus/caihong/adsp.mbn", "qcom/sm8650/Oneplus/caihong/adsp_dtb.mbn"])
+
+            # Disabled parent MUST propagate to children!
+            dtb_dis = root / "dis.dtb"
+            dtb_dis.write_bytes(_build_test_dtb("disabled"))
+            parsed_dis = vtc.parse_fdt_binary(dtb_dis)
+            self.assertNotIn("qcom,sm8650-dwc3", parsed_dis["enabled_compatibles"])
+            self.assertIn("qcom,sm8650-dwc3", parsed_dis["disabled_compatibles"])
+
+            # Disabling CONFIG_UCSI_PMIC_GLINK & CONFIG_QCOM_PMIC_GLINK MUST produce role-switch blockers
+            ir = root / "ir"
+            (ir / "etc").mkdir(parents=True)
+            (ir / "etc/trial-initramfs-modules.list").write_text("", encoding="utf-8")
+            cfg = root / "no_glink.config"
+            cfg.write_text(
+                "CONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_ZSTD=y\nCONFIG_USB=y\nCONFIG_USB_DWC3=y\n"
+                "CONFIG_USB_DWC3_QCOM=y\nCONFIG_USB_XHCI_HCD=y\nCONFIG_USB_XHCI_PLATFORM=y\n"
+                "CONFIG_PHY_QCOM_QMP_COMBO=y\nCONFIG_PHY_SNPS_EUSB2=y\nCONFIG_PHY_QCOM_EUSB2_REPEATER=y\n"
+                "CONFIG_SCSI=y\nCONFIG_BLK_DEV_SD=y\nCONFIG_USB_STORAGE=y\nCONFIG_EXT4_FS=y\n"
+                "CONFIG_TYPEC=y\nCONFIG_TYPEC_UCSI=y\n# CONFIG_UCSI_PMIC_GLINK is not set\n# CONFIG_QCOM_PMIC_GLINK is not set\n",
+                encoding="utf-8",
+            )
+            audit = vtc.audit_kernel_early_boot_config(cfg, ir, "7.3.0-test")
+            self.assertTrue(any("CONFIG_UCSI_PMIC_GLINK" in b for b in audit["kernel_driver_blockers"]))
+            self.assertTrue(any("CONFIG_QCOM_PMIC_GLINK" in b for b in audit["kernel_driver_blockers"]))
+
+            # Unrelated module substituting for modular required driver (CONFIG_USB_STORAGE=m with dummy_mod listed) MUST FAIL
+            cfg_sub = root / "sub.config"
+            cfg_sub.write_text(
+                "CONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_ZSTD=y\nCONFIG_USB=y\nCONFIG_USB_DWC3=y\n"
+                "CONFIG_USB_DWC3_QCOM=y\nCONFIG_USB_XHCI_HCD=y\nCONFIG_USB_XHCI_PLATFORM=y\n"
+                "CONFIG_PHY_QCOM_QMP_COMBO=y\nCONFIG_PHY_SNPS_EUSB2=y\nCONFIG_PHY_QCOM_EUSB2_REPEATER=y\n"
+                "CONFIG_SCSI=y\nCONFIG_BLK_DEV_SD=y\nCONFIG_USB_STORAGE=m\nCONFIG_EXT4_FS=y\n"
+                "CONFIG_TYPEC=y\nCONFIG_TYPEC_UCSI=y\nCONFIG_UCSI_PMIC_GLINK=y\nCONFIG_QCOM_PMIC_GLINK=y\n",
+                encoding="utf-8",
+            )
+            (ir / "etc/trial-initramfs-modules.list").write_text("dummy_unrelated_mod\n", encoding="utf-8")
+            (ir / "lib/modules/7.3.0-test/kernel").mkdir(parents=True)
+            (ir / "lib/modules/7.3.0-test/kernel/dummy_unrelated_mod.ko").write_bytes(b"\x7fELF\x00vermagic=7.3.0-test SMP\x00")
+            (ir / "lib/modules/7.3.0-test/modules.dep").write_text("kernel/dummy_unrelated_mod.ko:\n", encoding="utf-8")
+            audit_sub = vtc.audit_kernel_early_boot_config(cfg_sub, ir, "7.3.0-test")
+            self.assertTrue(any("MODULAR_REQUIRED_DRIVER_UNMATCHED:CONFIG_USB_STORAGE" in b for b in audit_sub["kernel_driver_blockers"]))
+
+
 if __name__ == "__main__":
     unittest.main()

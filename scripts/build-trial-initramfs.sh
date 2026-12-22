@@ -210,6 +210,8 @@ PYEOF
     [[ -x "$INITRAMFS_ROOT/sbin/poweroff" ]] || ln -sf ../bin/busybox "$INITRAMFS_ROOT/sbin/poweroff"
     [[ -x "$INITRAMFS_ROOT/sbin/modprobe" ]] || ln -sf ../bin/busybox "$INITRAMFS_ROOT/sbin/modprobe"
     [[ -x "$INITRAMFS_ROOT/sbin/insmod" ]] || ln -sf ../bin/busybox "$INITRAMFS_ROOT/sbin/insmod"
+    [[ -x "$INITRAMFS_ROOT/bin/uname" ]] || ln -sf busybox "$INITRAMFS_ROOT/bin/uname"
+    [[ -x "$INITRAMFS_ROOT/bin/tr" ]] || ln -sf busybox "$INITRAMFS_ROOT/bin/tr"
   fi
   ARM64_USERLAND_POPULATED="true"
 fi

@@ -77,6 +77,7 @@ if [ "$TEST_MODE" != "1" ]; then
   $MOUNT_CMD -t proc proc "$PROC_ROOT" 2>/dev/null || true
   $MOUNT_CMD -t sysfs sysfs "$SYSFS_ROOT" 2>/dev/null || true
   $MOUNT_CMD -t devtmpfs devtmpfs "$DEV_ROOT" 2>/dev/null || true
+  echo "[caihong-trial-init] PID=$$ starting in real initramfs mode"
 fi
 
 # Step 1: Verify required runtime dependencies exist
@@ -139,7 +140,15 @@ if [ -f "$MODULES_LIST" ]; then
     if ! command -v "$MODPROBE_BIN" >/dev/null 2>&1 && [ ! -x "$MODPROBE_BIN" ]; then
       fail_closed "MODPROBE_MISSING" "Required modular early-boot drivers listed ($REQ_MODS) but modprobe not found: $MODPROBE_BIN"
     fi
-    ACTIVE_KREL="${KREL_OVERRIDE:-$(uname -r 2>/dev/null || true)}"
+    if [ -n "$KREL_OVERRIDE" ]; then
+      ACTIVE_KREL="$KREL_OVERRIDE"
+    elif [ -r "$PROC_ROOT/sys/kernel/osrelease" ]; then
+      IFS= read -r ACTIVE_KREL < "$PROC_ROOT/sys/kernel/osrelease" || ACTIVE_KREL=""
+    elif command -v uname >/dev/null 2>&1; then
+      ACTIVE_KREL="$(uname -r 2>/dev/null || true)"
+    else
+      ACTIVE_KREL=""
+    fi
     if [ -z "$ACTIVE_KREL" ] || [ ! -f "$MODULES_ROOT/$ACTIVE_KREL/modules.dep" ]; then
       fail_closed "MODULES_DEP_MISSING" "Missing kernel module index $MODULES_ROOT/$ACTIVE_KREL/modules.dep for required modules:$REQ_MODS"
     fi
@@ -222,4 +231,7 @@ $MOUNT_CMD --move "$PROC_ROOT" "$NEWROOT/proc" || fail_closed "MOUNT_MOVE_FAILED
 $MOUNT_CMD --move "$SYSFS_ROOT" "$NEWROOT/sys" || fail_closed "MOUNT_MOVE_FAILED" "Failed to move /sys"
 $MOUNT_CMD --move "$DEV_ROOT" "$NEWROOT/dev" || fail_closed "MOUNT_MOVE_FAILED" "Failed to move /dev"
 
+if [ "$TEST_MODE" != "1" ]; then
+  echo "[caihong-trial-init] PID=$$ verified USB root=$SELECTED_DEV dev=$DEV_NAME uuid=$TRIAL_UUID sysfs=$RESOLVED_SYSFS; executing switch_root -> /sbin/init"
+fi
 exec $SWITCH_ROOT_CMD "$NEWROOT" /sbin/init

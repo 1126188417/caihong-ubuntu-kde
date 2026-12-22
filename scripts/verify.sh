@@ -118,7 +118,7 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
   if (( LIMITED_LOCAL == 1 )); then
     TRIAL_EXTRA+=(--limited-local)
   else
-    TRIAL_EXTRA+=(--strict-delivery --run-trial-negatives --negatives-out "$REPORT_DIR/trial-negative-tests.json")
+    TRIAL_EXTRA+=(--strict-delivery --run-trial-negatives --negatives-out "$REPORT_DIR/trial-negative-tests.json" --run-boot-repack-proof --repack-proof-out "$REPORT_DIR/boot-repack-synthetic-diff.json")
   fi
   python3 "$TRIAL_VER_PY" \
     --trial-dir "$IN_DIR/trial-usb" \
