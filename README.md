@@ -4,16 +4,11 @@
 
 > **安全红线**：本仓库仅负责云端构建与离线验包，**禁止任何自动刷写、分区、切槽或覆盖现有 Arch 的脚本**。产物中的 `INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img` 默认以 `rw` 挂载 `PARTLABEL=userdata`，**严禁作为试用镜像直接启动**。公开仓库禁止提交任何平板备份、专有闭源固件、单机校准、密钥或私人日志。
 
-## 当前阶段（2026-12-22 · R6 离线验包加固与 SM8650 USB-C 依赖诊断）
+## R8 Enhanced · 2026-12-23
 
-- **云端构建与离线验包**：**全部通过（73/73 单元与回归测试 + 真实产物 5/5 试用负测与 8/8 安装负测阻断 + 隔离 ARM64 QEMU 6/6 实跑 + 真实 DTB/`.config` 依赖矩阵审计）**
-  - 最新绿灯运行（R6，复用 R3 内核与 RootFS）：[Build Caihong Ubuntu 26.04 ARM64 KDE #51005541059](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51005541059)
-  - 对应分支与提交：`build/ubuntu-2604-kde-r6` @ `95cff67f77c9d79e5f2cb3992513896d378d2977`
-  - 历史基线保留：R1 已合入 `main`（PR #1 / Run `#50739057338`）；R2（`build/ubuntu-2604-kde-r2` / `#50819899043`）；R3（`build/ubuntu-2604-kde-r3` / `#50947960403`，提供已验内核与 RootFS 基线）；R4（`build/ubuntu-2604-kde-r4` / `#50964401986`）；R5（`build/ubuntu-2604-kde-r5` / `#50971146155`）。
-  - R6 新增：修复 R5 验包 4 类盲点并强制 fail-closed（区分 `--strict-delivery` 与 `--limited-local`）、对真实产物复制件执行 5 项试用语义负测（`trial-negative-tests.json`）、硬化 `/init` 早期模块加载、基于真实解出 `sm8650-oneplus-caihong.dtb` + `kernel-candidate.config` 输出 USB-C 依赖矩阵并识别 ADSP 自举循环风险（`UNRESOLVED_OFFLINE_HARDWARE_RISK`），以及 `firmware_tool.py` 双根前后双验包、试用 ext4 值级元数据比对、动态扩容与本地 `--inject-early-adsp-fw` 钩子。
-- **私有固件状态**：`DEV-INCOMPLETE`（不含私有高通固件，需按 [docs/FIRMWARE-PROVENANCE.md](docs/FIRMWARE-PROVENANCE.md) 在本地离线核验与重打包）
-- **独立 USB 试用候选状态**：`OFFLINE_BOOT_CANDIDATE_NOT_HARDWARE_TESTED`
-- **真机实测与恢复演练**：`hardware_test: NOT_TESTED`、`trial_boot_hardware_test: NOT_TESTED`、`arch_restore: NOT_VERIFIED`、`device_write_authorized: false`（当前完整保留平板现有 Arch 系统；A 槽不是备份系统）
+[构建 #22](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51118100198) 通过 88 项测试、双根离线审计和 5 个通用 ARM64 VM 切根场景。详见 [R8 验证报告](RESULT-R8.md)。
+
+**暂不可上机。** 串口出现登录提示，但 D-Bus 和 wpa_supplicant 报错，未验证建号和 KDE 桌面。公开 initramfs 缺少早期 ADSP 固件和模块，平板 USB 主机供电链路与 Arch 恢复尚未验证。保留现有系统，不刷写或改槽。
 
 ## 关键文档导航
 
@@ -54,5 +49,6 @@ python3 ./firmware_tool.py \
 
 ## 如何复跑构建
 
-- **自动快速复用**：推送至 `build/ubuntu-2604-kde*` 分支时，`Preflight` 自动校验 `sources.lock`、`scripts/kernel.sh`、`scripts/rootfs.sh`、`patches/**` 的输入指纹；若与已验基线一致，自动跳过双内核与 RootFS 重编，约 **7–8 分钟**完成 Preflight + Assemble + Verify；若改动了内核或 RootFS 输入（或在 `workflow_dispatch` 中设 `force_full_build=true`），则自动执行完整全量编译。
+R8 每次重建根系统。内核仅在 R3 来源、输入和制品校验匹配时复用，制品过期或输入变化时重新编译。
+
 - **仅改文档跳过编译**：仅修改 `README*.md`、`STATUS.md`、`RESULT*.md` 或 `docs/**` 时由 `paths-ignore` 自动跳过。
