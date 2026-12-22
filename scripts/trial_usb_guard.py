@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 """Production USB trial-root isolation guard for OnePlus Pad Pro (caihong).
 
-Ensures an external USB trial root can NEVER fall back to, mount, fsck, or
-swap onto internal UFS storage (e.g., Arch Linux on PARTLABEL=userdata).
-
-Key invariants:
-1. Bus/transport verification via sysfs topology (NEVER relies on /dev/sdX naming):
-   - Requires the parent block device's sysfs realpath/uevent to traverse a USB
-     controller/bus (e.g., '/usb' path component or USB transport marker).
-   - Explicitly rejects internal UFS/platform/MMC/NVMe paths (e.g., 'ufshc',
-     '1d84000.ufshc', 'ufs', 'mmc').
-2. Unique UUID resolution: rejects missing UUID or duplicate UUIDs across devices.
-3. Trial marker verification: requires '/.caihong-ubuntu-trial-root' inside the
-   candidate root with matching TRIAL_UUID=<uuid> and ISOLATED_FROM_INTERNAL_UFS=1.
-4. Zero fallback: if validation fails, exits non-zero (fail-closed), never
-   falling back to PARTLABEL=userdata or any other device.
-5. Static fstab & automount audit: rejects any trial /etc/fstab referencing
-   userdata, internal UFS, non-zram swap, or fsck passno != 0 on non-root entries.
+R3 upgrades:
+- Adds `enumerate-select` mode that walks <sysfs-root>/class/block directly,
+  queries blkid metadata across ALL attached block devices, enforces unique UUID
+  and USB physical bus topology, and BINDS marker verification directly to the
+  resolved /dev/<dev_name> via a read-only temporary mount (no caller-supplied
+  unverified mount_probe_dir).
+- Fail-closed on every error path: NEVER falls back to PARTLABEL=userdata or
+  internal UFS storage.
 """
 from __future__ import annotations
 
@@ -24,12 +16,13 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
 MARKER_FILENAME = ".caihong-ubuntu-trial-root"
-INTERNAL_BUS_TOKENS = ("ufshc", "/ufs/", "1d84000.ufshc", "platform/soc", "mmc_host", "nvme")
 
 
 class TrialIsolationError(RuntimeError):
@@ -40,7 +33,6 @@ class TrialIsolationError(RuntimeError):
 
 
 def _base_block_name(dev_name: str) -> str:
-    """Map partition name (e.g. sda1, sdb14, nvme0n1p1) to parent disk name if needed."""
     m = re.match(r"^(sd[a-z]+)\d+$", dev_name)
     if m:
         return m.group(1)
@@ -57,7 +49,6 @@ def classify_block_transport(dev_name: str, sysfs_root: Path) -> Dict[str, objec
     if not entry.exists():
         raise TrialIsolationError("SYSFS_MISSING", f"Block device '{dev_name}' not found under {block_dir}")
 
-    # Resolve partition -> parent disk if partition has no direct 'device' symlink
     dev_link = entry / "device"
     if not dev_link.exists():
         parent_name = _base_block_name(dev_name)
@@ -103,16 +94,25 @@ def load_marker_file(marker_path: Path) -> Dict[str, str]:
     return data
 
 
+def _verify_marker_dict(marker: Dict[str, str], expected_uuid: str) -> None:
+    if marker.get("TRIAL_UUID", "").lower() != expected_uuid.lower():
+        raise TrialIsolationError(
+            "MARKER_UUID_MISMATCH",
+            f"Marker TRIAL_UUID ({marker.get('TRIAL_UUID')!r}) != expected ({expected_uuid!r})",
+        )
+    if marker.get("ISOLATED_FROM_INTERNAL_UFS") != "1":
+        raise TrialIsolationError(
+            "MARKER_ISOLATION_FLAG_MISSING",
+            f"Marker {MARKER_FILENAME} does not assert ISOLATED_FROM_INTERNAL_UFS=1",
+        )
+
+
 def select_isolated_usb_root(
     expected_uuid: str,
     candidates: List[Dict[str, str]],
     sysfs_root: Path,
 ) -> Dict[str, object]:
-    """Select the unique, USB-attached, marker-verified trial root partition.
-
-    `candidates` is a list of dicts:
-      {"dev_name": "sda1", "uuid": "...", "partlabel": "...", "mount_probe_dir": "/path/to/probe"}
-    """
+    """Select the unique, USB-attached, marker-verified trial root partition from an inventory."""
     if not expected_uuid or not re.match(r"^[0-9a-fA-F-]{8,64}$", expected_uuid):
         raise TrialIsolationError("UUID_INVALID", f"Invalid expected trial UUID: {expected_uuid!r}")
 
@@ -148,16 +148,7 @@ def select_isolated_usb_root(
 
     probe_dir = Path(chosen.get("mount_probe_dir", ""))
     marker = load_marker_file(probe_dir / MARKER_FILENAME)
-    if marker.get("TRIAL_UUID", "").lower() != expected_uuid.lower():
-        raise TrialIsolationError(
-            "MARKER_UUID_MISMATCH",
-            f"Marker TRIAL_UUID ({marker.get('TRIAL_UUID')!r}) != expected ({expected_uuid!r})",
-        )
-    if marker.get("ISOLATED_FROM_INTERNAL_UFS") != "1":
-        raise TrialIsolationError(
-            "MARKER_ISOLATION_FLAG_MISSING",
-            f"Marker {MARKER_FILENAME} does not assert ISOLATED_FROM_INTERNAL_UFS=1",
-        )
+    _verify_marker_dict(marker, expected_uuid)
 
     return {
         "selected_device": f"/dev/{dev_name}",
@@ -166,6 +157,126 @@ def select_isolated_usb_root(
         "resolved_sysfs_path": transport_info["resolved_sysfs_path"],
         "marker_verified": True,
         "internal_ufs_touched": False,
+    }
+
+
+def parse_blkid_export(text: str) -> Dict[str, Dict[str, str]]:
+    """Parse `blkid -o export` output into {dev_name: {uuid, partlabel, type}}."""
+    records: Dict[str, Dict[str, str]] = {}
+    cur: Dict[str, str] = {}
+    for raw in text.splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            if "DEVNAME" in cur:
+                dev_name = Path(cur["DEVNAME"]).name
+                records[dev_name] = {
+                    "dev_name": dev_name,
+                    "dev_path": cur["DEVNAME"],
+                    "uuid": cur.get("UUID", ""),
+                    "partlabel": cur.get("PARTLABEL", ""),
+                    "fstype": cur.get("TYPE", ""),
+                }
+            cur = {}
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            cur[k.strip()] = v.strip()
+    return records
+
+
+def enumerate_and_select_usb_root(
+    expected_uuid: str,
+    sysfs_root: Path = Path("/sys"),
+    dev_root: Path = Path("/dev"),
+    blkid_cmd: Optional[List[str]] = None,
+    mount_cmd: Optional[List[str]] = None,
+    umount_cmd: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Enumerate live/simulated /sys/class/block devices, verify bus, and bind marker probe to exact /dev node."""
+    if not expected_uuid or not re.match(r"^[0-9a-fA-F-]{8,64}$", expected_uuid):
+        raise TrialIsolationError("UUID_INVALID", f"Invalid expected trial UUID: {expected_uuid!r}")
+
+    block_dir = sysfs_root / "class" / "block"
+    if not block_dir.is_dir():
+        raise TrialIsolationError("SYSFS_MISSING", f"Sysfs block directory missing: {block_dir}")
+
+    # Enumerate candidate block entries (exclude virtual loop/ram/zram)
+    enumerated = sorted(
+        p.name for p in block_dir.iterdir()
+        if not re.match(r"^(loop|ram|zram|dm-)\d*$", p.name)
+    )
+    if not enumerated:
+        raise TrialIsolationError("NO_BLOCK_DEVICES", "No physical block devices enumerated in sysfs")
+
+    # Query blkid across all devices
+    cmd = blkid_cmd or ["blkid", "-o", "export"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode not in (0, 2):
+        raise TrialIsolationError("BLKID_FAILED", f"blkid failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    blkid_map = parse_blkid_export(proc.stdout)
+
+    # Filter enumerated sysfs devices that match expected_uuid
+    matches: List[Dict[str, str]] = []
+    for dev_name in enumerated:
+        rec = blkid_map.get(dev_name)
+        if rec and rec.get("uuid", "").lower() == expected_uuid.lower():
+            matches.append(rec)
+
+    if len(matches) == 0:
+        raise TrialIsolationError(
+            "UUID_NOT_FOUND",
+            f"Expected trial UUID '{expected_uuid}' not found among enumerated sysfs block devices {enumerated}; refusing fallback.",
+        )
+    if len(matches) > 1:
+        devs = [m["dev_name"] for m in matches]
+        raise TrialIsolationError(
+            "UUID_DUPLICATE",
+            f"Duplicate UUID '{expected_uuid}' found across enumerated devices {devs}; refusing ambiguous boot.",
+        )
+
+    chosen = matches[0]
+    dev_name = chosen["dev_name"]
+    if chosen.get("partlabel", "").lower() == "userdata":
+        raise TrialIsolationError(
+            "INTERNAL_USERDATA_FORBIDDEN",
+            f"Enumerated device '{dev_name}' carries forbidden PARTLABEL=userdata; refusing trial boot.",
+        )
+
+    transport_info = classify_block_transport(dev_name, sysfs_root)
+    if not transport_info["is_usb"]:
+        raise TrialIsolationError(
+            "NON_USB_TRANSPORT",
+            f"Enumerated device '{dev_name}' is not on USB transport ({transport_info['transport']}); refusing internal storage.",
+        )
+
+    # Bind marker read directly to the exact resolved device node via read-only mount
+    bound_dev = str(dev_root / dev_name)
+    m_cmd = mount_cmd or ["mount", "-o", "ro,nosuid,nodev,noexec"]
+    u_cmd = umount_cmd or ["umount"]
+
+    with tempfile.TemporaryDirectory(prefix="caihong-trial-probe-") as mnt_dir:
+        m_proc = subprocess.run([*m_cmd, bound_dev, mnt_dir], capture_output=True, text=True, check=False)
+        if m_proc.returncode != 0:
+            raise TrialIsolationError(
+                "PROBE_MOUNT_FAILED",
+                f"Failed to read-only mount verified USB device '{bound_dev}': {m_proc.stderr.strip()}",
+            )
+        try:
+            marker = load_marker_file(Path(mnt_dir) / MARKER_FILENAME)
+            _verify_marker_dict(marker, expected_uuid)
+        finally:
+            subprocess.run([*u_cmd, mnt_dir], capture_output=True, text=True, check=False)
+
+    return {
+        "mode": "enumerate_and_bind",
+        "selected_device": bound_dev,
+        "dev_name": dev_name,
+        "uuid": expected_uuid,
+        "transport": transport_info["transport"],
+        "resolved_sysfs_path": transport_info["resolved_sysfs_path"],
+        "marker_bound_to_device": True,
+        "internal_ufs_touched": False,
+        "fallback_allowed": False,
     }
 
 
@@ -209,7 +320,7 @@ def audit_trial_fstab(fstab_text: str, expected_uuid: str) -> Dict[str, object]:
 
 
 def audit_automount_policy(rootfs_dir: Path) -> Dict[str, object]:
-    """Verify desktop automount is disabled or explicitly ignores internal UFS."""
+    """Verify desktop automount is disabled so internal UFS / Arch userdata is never auto-mounted."""
     cfg = rootfs_dir / "etc/xdg/kded_device_automounterrc"
     if not cfg.is_file():
         raise TrialIsolationError(
@@ -229,10 +340,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Caihong isolated USB trial-root guard")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_sel = sub.add_parser("select", help="Validate & select isolated USB trial root")
+    p_sel = sub.add_parser("select", help="Validate & select isolated USB trial root from inventory JSON")
     p_sel.add_argument("--expected-uuid", required=True)
-    p_sel.add_argument("--inventory", required=True, help="JSON file listing candidate block devices")
-    p_sel.add_argument("--sysfs-root", default="/sys", help="Sysfs root path (overridable for tests)")
+    p_sel.add_argument("--inventory", required=True)
+    p_sel.add_argument("--sysfs-root", default="/sys")
+
+    p_enum = sub.add_parser("enumerate-select", help="Enumerate sysfs/blkid and bind marker probe directly to /dev node")
+    p_enum.add_argument("--expected-uuid", required=True)
+    p_enum.add_argument("--sysfs-root", default="/sys")
+    p_enum.add_argument("--dev-root", default="/dev")
+    p_enum.add_argument("--blkid-cmd", default="", help="Optional override blkid command (whitespace-split, for offline tests)")
+    p_enum.add_argument("--mount-cmd", default="", help="Optional override ro mount command (for offline tests)")
+    p_enum.add_argument("--umount-cmd", default="", help="Optional override umount command (for offline tests)")
 
     p_fs = sub.add_parser("audit-fstab", help="Audit trial /etc/fstab for internal UFS isolation")
     p_fs.add_argument("--expected-uuid", required=True)
@@ -245,6 +364,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "select":
         candidates = json.loads(Path(args.inventory).read_text(encoding="utf-8"))
         res = select_isolated_usb_root(args.expected_uuid, candidates, Path(args.sysfs_root))
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "enumerate-select":
+        res = enumerate_and_select_usb_root(
+            expected_uuid=args.expected_uuid,
+            sysfs_root=Path(args.sysfs_root),
+            dev_root=Path(args.dev_root),
+            blkid_cmd=args.blkid_cmd.split() if args.blkid_cmd else None,
+            mount_cmd=args.mount_cmd.split() if args.mount_cmd else None,
+            umount_cmd=args.umount_cmd.split() if args.umount_cmd else None,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "audit-fstab":

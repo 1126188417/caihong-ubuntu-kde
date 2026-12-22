@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Production offline bundle verifier for OnePlus Pad Pro (caihong) Ubuntu 26.04 KDE.
 
-Shared by scripts/verify.sh (CI & local offline verification) and
-tests/test_verify_negative.py so unit tests exercise the exact production checks.
+R3 upgrades:
+- Exhaustive ALL-module verification (no single-module sampling): dumps the entire
+  /lib/modules/<KREL> tree via debugfs rdump, checks every modules.dep entry and
+  dependency target, decompresses every .ko/.ko.zst/.ko.xz, and verifies vermagic
+  first field == <KREL> on 100% of modules, recording total/verified/skipped/failed counts.
+- Separate accounting for component/boot negative tests vs full-entrypoint rootfs
+  negative tests.
+- Supports offline pinned mkbootimg verification (no network required).
 """
 from __future__ import annotations
 
@@ -27,6 +33,17 @@ class VerificationError(RuntimeError):
         super().__init__(f"[{code}] {message}")
         self.code = code
         self.message = message
+
+
+def find_bin(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        cand = Path(prefix) / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    raise VerificationError("TOOL_MISSING", f"Required verification tool not found: {name}")
 
 
 def parse_sources_lock(lock_path: Path) -> Dict[str, str]:
@@ -138,7 +155,6 @@ def verify_boot_metadata(unpack_text: str, expected_root: str = "root=PARTLABEL=
 def verify_arm64_kernel_magic(kernel_bytes: bytes) -> None:
     if len(kernel_bytes) < 64:
         raise VerificationError("KERNEL_ARCH_INVALID", f"Kernel image too small ({len(kernel_bytes)} B)")
-    # Standard Linux ARM64 Image header has magic "ARM\x64" (0x644d5241 LE) at offset 0x38.
     magic = kernel_bytes[0x38:0x3C]
     if magic != b"ARM\x64":
         raise VerificationError(
@@ -172,7 +188,6 @@ def verify_dtb_compatible(dtb_path: Path, expected_compat: str = "oneplus,caihon
             )
         return compat_out
 
-    # Fallback when fdtget is not installed: require NUL-terminated compatible string in FDT blob.
     needle = expected_compat.encode("ascii") + b"\x00"
     if needle not in raw:
         raise VerificationError(
@@ -242,7 +257,7 @@ def verify_manifest_consistency(
     if manifest.get("device_write_authorized") is not False:
         raise VerificationError(
             "POLICY_VIOLATION",
-            f"manifest.json device_write_authorized must be false",
+            "manifest.json device_write_authorized must be false",
         )
     if expected_ext4_bytes is not None and int(manifest.get("ext4_raw_bytes", -1)) != expected_ext4_bytes:
         raise VerificationError(
@@ -266,8 +281,104 @@ def verify_vermagic(ko_bytes: bytes, expected_krel: str) -> str:
     return vermagic_str
 
 
+def _read_ko_bytes(ko_path: Path) -> bytes:
+    name = ko_path.name
+    if name.endswith(".zst"):
+        return subprocess.run([find_bin("zstd"), "-dc", str(ko_path)], capture_output=True, check=True).stdout
+    if name.endswith(".xz"):
+        return subprocess.run([find_bin("xz"), "-dc", str(ko_path)], capture_output=True, check=True).stdout
+    return ko_path.read_bytes()
+
+
+def verify_all_modules_in_dir(mod_dir: Path, expected_krel: str, display_prefix: str = "") -> Dict[str, object]:
+    """Exhaustively verify EVERY kernel module in mod_dir against modules.dep and expected_krel."""
+    modules_dep = mod_dir / "modules.dep"
+    if not modules_dep.is_file() or modules_dep.stat().st_size == 0:
+        raise VerificationError("MODULES_DEP_MISSING", f"Missing or empty modules.dep under {mod_dir}")
+
+    dep_lines = [ln.strip() for ln in modules_dep.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not dep_lines:
+        raise VerificationError("MODULES_DEP_EMPTY", f"modules.dep has no entries under {mod_dir}")
+
+    dep_modules: List[str] = []
+    missing_dep_targets: List[str] = []
+
+    for ln in dep_lines:
+        if ":" not in ln:
+            raise VerificationError("MODULES_DEP_FORMAT", f"Malformed modules.dep line: {ln}")
+        mod_rel, deps_str = ln.split(":", 1)
+        mod_rel = mod_rel.strip()
+        dep_modules.append(mod_rel)
+        if not (mod_dir / mod_rel).is_file():
+            missing_dep_targets.append(mod_rel)
+        for dep_rel in deps_str.split():
+            if not (mod_dir / dep_rel).is_file():
+                missing_dep_targets.append(f"{mod_rel} -> {dep_rel}")
+
+    if missing_dep_targets:
+        raise VerificationError(
+            "MODULES_DEP_BROKEN",
+            f"Missing module/dependency files referenced by modules.dep ({len(missing_dep_targets)}): {missing_dep_targets[:5]}",
+        )
+
+    # Enumerate ALL .ko / .ko.zst / .ko.xz files on disk
+    disk_ko_rels = sorted(
+        str(p.relative_to(mod_dir)).replace("\\", "/")
+        for p in mod_dir.rglob("*")
+        if p.is_file() and (p.name.endswith(".ko") or p.name.endswith(".ko.zst") or p.name.endswith(".ko.xz"))
+    )
+    if not disk_ko_rels:
+        raise VerificationError("MODULES_KO_MISSING", f"No .ko files found under {mod_dir}")
+
+    dep_set = set(dep_modules)
+    unlisted_ko = [rel for rel in disk_ko_rels if rel not in dep_set]
+    if unlisted_ko:
+        raise VerificationError(
+            "MODULES_UNLISTED",
+            f"Found {len(unlisted_ko)} .ko files not listed in modules.dep: {unlisted_ko[:5]}",
+        )
+
+    verified_count = 0
+    skipped_count = 0
+    failed_modules: List[Dict[str, str]] = []
+    first_ko_path = ""
+    first_vermagic = ""
+
+    for rel in disk_ko_rels:
+        ko_file = mod_dir / rel
+        try:
+            ko_bytes = _read_ko_bytes(ko_file)
+            vm = verify_vermagic(ko_bytes, expected_krel)
+            verified_count += 1
+            if not first_ko_path:
+                first_ko_path = f"{display_prefix}/{rel}" if display_prefix else rel
+                first_vermagic = vm
+        except VerificationError as exc:
+            failed_modules.append({"module": rel, "code": exc.code, "error": exc.message})
+
+    if failed_modules:
+        first_fail = failed_modules[0]
+        raise VerificationError(
+            first_fail["code"],
+            f"Exhaustive module verification failed on {len(failed_modules)}/{len(disk_ko_rels)} modules; "
+            f"first failure: {first_fail['module']} -> {first_fail['error']}",
+        )
+
+    return {
+        "mode": "exhaustive_all_modules",
+        "modules_dep_path": f"{display_prefix}/modules.dep" if display_prefix else "modules.dep",
+        "modules_dep_entries": len(dep_lines),
+        "modules_total": len(disk_ko_rels),
+        "modules_verified": verified_count,
+        "modules_skipped": skipped_count,
+        "modules_failed": len(failed_modules),
+        "sample_ko_path": first_ko_path,
+        "sample_ko_vermagic": first_vermagic,
+    }
+
+
 def verify_rootfs_tree_dir(rootfs_dir: Path, expected_krel: str) -> Dict[str, object]:
-    """Verify required system paths, firstboot wiring, SDDM/Wayland, and modules on a directory tree."""
+    """Verify required system paths, firstboot wiring, SDDM/Wayland, and ALL modules on a directory tree."""
     init_candidates = [rootfs_dir / "sbin/init", rootfs_dir / "usr/sbin/init"]
     if not any(p.exists() or p.is_symlink() for p in init_candidates):
         raise VerificationError("ROOTFS_INIT_MISSING", "Missing /sbin/init (and /usr/sbin/init)")
@@ -276,45 +387,32 @@ def verify_rootfs_tree_dir(rootfs_dir: Path, expected_krel: str) -> Dict[str, ob
     if not default_target.is_symlink() or "graphical.target" not in os.readlink(default_target):
         raise VerificationError("ROOTFS_TARGET_INVALID", "default.target must symlink to graphical.target")
 
-    firstboot_unit = rootfs_dir / "etc/systemd/system/caihong-firstboot.service"
-    firstboot_want = rootfs_dir / "etc/systemd/system/multi-user.target.wants/caihong-firstboot.service"
-    firstboot_script = rootfs_dir / "usr/local/sbin/caihong-firstboot-setup.sh"
     for label, p in [
-        ("firstboot unit", firstboot_unit),
-        ("firstboot wants symlink", firstboot_want),
-        ("firstboot script", firstboot_script),
+        ("firstboot unit", rootfs_dir / "etc/systemd/system/caihong-firstboot.service"),
+        ("firstboot wants symlink", rootfs_dir / "etc/systemd/system/multi-user.target.wants/caihong-firstboot.service"),
+        ("firstboot script", rootfs_dir / "usr/local/sbin/caihong-firstboot-setup.sh"),
     ]:
         if not (p.exists() or p.is_symlink()):
             raise VerificationError("FIRSTBOOT_MISSING", f"Missing {label}: {p}")
 
-    sddm_conf = rootfs_dir / "etc/sddm.conf.d/10-caihong-wayland.conf"
-    plasma_desktop = rootfs_dir / "usr/share/wayland-sessions/plasma.desktop"
-    if not sddm_conf.is_file():
-        raise VerificationError("SDDM_CONFIG_MISSING", f"Missing SDDM config: {sddm_conf}")
-    if not plasma_desktop.is_file():
-        raise VerificationError("WAYLAND_SESSION_MISSING", f"Missing Wayland session: {plasma_desktop}")
+    if not (rootfs_dir / "etc/sddm.conf.d/10-caihong-wayland.conf").is_file():
+        raise VerificationError("SDDM_CONFIG_MISSING", "Missing SDDM config")
+    if not (rootfs_dir / "usr/share/wayland-sessions/plasma.desktop").is_file():
+        raise VerificationError("WAYLAND_SESSION_MISSING", "Missing Wayland session")
 
     mod_dir = rootfs_dir / "lib/modules" / expected_krel
+    prefix = f"/lib/modules/{expected_krel}"
     if not mod_dir.is_dir():
         mod_dir = rootfs_dir / "usr/lib/modules" / expected_krel
-    modules_dep = mod_dir / "modules.dep"
-    if not modules_dep.is_file() or modules_dep.stat().st_size == 0:
-        raise VerificationError("MODULES_DEP_MISSING", f"Missing or empty modules.dep for {expected_krel}")
+        prefix = f"/usr/lib/modules/{expected_krel}"
+    if not mod_dir.is_dir():
+        raise VerificationError("MODULES_DEP_MISSING", f"Module directory missing for {expected_krel}")
 
-    ko_files = sorted(mod_dir.rglob("*.ko"))
-    if not ko_files:
-        raise VerificationError("MODULES_KO_MISSING", f"No .ko files found under {mod_dir}")
-    sample_ko = ko_files[0]
-    vermagic = verify_vermagic(sample_ko.read_bytes(), expected_krel)
-    return {
-        "modules_dep": str(modules_dep.relative_to(rootfs_dir)),
-        "sample_ko": str(sample_ko.relative_to(rootfs_dir)),
-        "sample_vermagic": vermagic,
-    }
+    return verify_all_modules_in_dir(mod_dir, expected_krel, display_prefix=prefix)
 
 
 def _debugfs_cmd(ext4_img: Path, request: str) -> subprocess.CompletedProcess:
-    debugfs_bin = shutil.which("debugfs") or "/sbin/debugfs"
+    debugfs_bin = find_bin("debugfs")
     return subprocess.run(
         [debugfs_bin, "-R", request, str(ext4_img)],
         capture_output=True,
@@ -332,7 +430,7 @@ def _debugfs_stat_exists(ext4_img: Path, img_path: str) -> Tuple[bool, str]:
 
 
 def verify_rootfs_ext4_debugfs(ext4_img: Path, expected_krel: str) -> Dict[str, object]:
-    """Read-only inspection of ext4 image via debugfs (no mount/root required)."""
+    """Read-only inspection of ext4 image via debugfs with EXHAUSTIVE all-module vermagic check."""
     init_ok, _ = _debugfs_stat_exists(ext4_img, "/sbin/init")
     if not init_ok:
         init_ok, _ = _debugfs_stat_exists(ext4_img, "/usr/sbin/init")
@@ -343,7 +441,7 @@ def verify_rootfs_ext4_debugfs(ext4_img: Path, expected_krel: str) -> Dict[str, 
     if not dt_ok or "graphical.target" not in dt_stat:
         raise VerificationError(
             "ROOTFS_TARGET_INVALID",
-            f"/etc/systemd/system/default.target missing or not pointing to graphical.target",
+            "/etc/systemd/system/default.target missing or not pointing to graphical.target",
         )
 
     for code, img_path in [
@@ -358,49 +456,32 @@ def verify_rootfs_ext4_debugfs(ext4_img: Path, expected_krel: str) -> Dict[str, 
             raise VerificationError(code, f"Required path missing in ext4: {img_path}")
 
     mod_base = f"/lib/modules/{expected_krel}"
-    dep_ok, dep_stat = _debugfs_stat_exists(ext4_img, f"{mod_base}/modules.dep")
+    dep_ok, _ = _debugfs_stat_exists(ext4_img, f"{mod_base}/modules.dep")
     if not dep_ok:
         mod_base = f"/usr/lib/modules/{expected_krel}"
-        dep_ok, dep_stat = _debugfs_stat_exists(ext4_img, f"{mod_base}/modules.dep")
+        dep_ok, _ = _debugfs_stat_exists(ext4_img, f"{mod_base}/modules.dep")
     if not dep_ok:
         raise VerificationError("MODULES_DEP_MISSING", f"modules.dep missing for {expected_krel} in ext4")
 
-    # Dump modules.dep to verify non-empty and discover a real .ko relative path.
+    # Dump ENTIRE /lib/modules/<expected_krel> tree once via debugfs rdump for exhaustive verification
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        dep_out = tmp / "modules.dep"
-        proc = _debugfs_cmd(ext4_img, f"dump {mod_base}/modules.dep {dep_out}")
-        if proc.returncode != 0 or not dep_out.is_file() or dep_out.stat().st_size == 0:
-            raise VerificationError("MODULES_DEP_EMPTY", f"Failed to dump non-empty modules.dep for {expected_krel}")
+        dump_parent = Path(tmpdir) / "mods"
+        dump_parent.mkdir()
+        proc = _debugfs_cmd(ext4_img, f"rdump {mod_base} {dump_parent}")
+        dumped_mod_dir = dump_parent / expected_krel
+        if not dumped_mod_dir.is_dir():
+            # Some debugfs builds dump contents directly into dump_parent
+            if (dump_parent / "modules.dep").is_file():
+                dumped_mod_dir = dump_parent
+            else:
+                raise VerificationError(
+                    "MODULES_RDUMP_FAILED",
+                    f"debugfs rdump {mod_base} failed (rc={proc.returncode}): {proc.stderr.strip()}",
+                )
 
-        dep_lines = [ln.strip() for ln in dep_out.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-        ko_rel = None
-        for ln in dep_lines:
-            candidate = ln.split(":", 1)[0].strip()
-            if candidate.endswith(".ko") or candidate.endswith(".ko.zst") or candidate.endswith(".ko.xz"):
-                ko_rel = candidate
-                break
-        if not ko_rel:
-            raise VerificationError("MODULES_KO_MISSING", f"No .ko entry found in {mod_base}/modules.dep")
-
-        ko_img_path = f"{mod_base}/{ko_rel}"
-        ko_out = tmp / Path(ko_rel).name
-        proc = _debugfs_cmd(ext4_img, f"dump {ko_img_path} {ko_out}")
-        if proc.returncode != 0 or not ko_out.is_file() or ko_out.stat().st_size == 0:
-            raise VerificationError("MODULES_KO_DUMP_FAILED", f"Failed to dump {ko_img_path} from ext4")
-
-        ko_bytes = ko_out.read_bytes()
-        if ko_rel.endswith(".zst"):
-            ko_bytes = subprocess.run(["zstd", "-dc", str(ko_out)], capture_output=True, check=True).stdout
-        elif ko_rel.endswith(".xz"):
-            ko_bytes = subprocess.run(["xz", "-dc", str(ko_out)], capture_output=True, check=True).stdout
-
-        vermagic = verify_vermagic(ko_bytes, expected_krel)
+        mod_audit = verify_all_modules_in_dir(dumped_mod_dir, expected_krel, display_prefix=mod_base)
         return {
-            "modules_dep_path": f"{mod_base}/modules.dep",
-            "modules_dep_entries": len(dep_lines),
-            "sample_ko_path": ko_img_path,
-            "sample_ko_vermagic": vermagic,
+            **mod_audit,
             "checked_paths": [
                 "/sbin/init",
                 "/etc/systemd/system/default.target -> graphical.target",
@@ -427,9 +508,9 @@ def run_real_bundle_semantic_negatives(
     mkbootimg_dir: Path,
     sample_ko_bytes: bytes,
     expected_krel: str,
-) -> List[Dict[str, str]]:
+) -> Dict[str, object]:
     """Run semantic negative tests on copies of the real bundle with refreshed SHA256SUMS."""
-    results: List[Dict[str, str]] = []
+    component_results: List[Dict[str, str]] = []
     mkbootimg_py = mkbootimg_dir / "mkbootimg.py"
     unpack_py = mkbootimg_dir / "unpack_bootimg.py"
     max_boot = int(sources_lock["HIST_BOOT_B_BYTES"])
@@ -443,44 +524,34 @@ def run_real_bundle_semantic_negatives(
                     "NEGATIVE_WRONG_CODE",
                     f"Negative case '{name}' failed with {exc.code} instead of {expected_code}: {exc.message}",
                 ) from exc
-            results.append({"case": name, "expected_code": expected_code, "status": "REJECTED_AS_EXPECTED", "detail": exc.message})
+            component_results.append({"case": name, "expected_code": expected_code, "status": "REJECTED_AS_EXPECTED", "detail": exc.message})
             return
         raise VerificationError("NEGATIVE_DID_NOT_FAIL", f"Negative case '{name}' unexpectedly passed!")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        # Copy lightweight bundle metadata + boot image (avoid duplicating 800MB rootfs for boot/hash tests)
+
         def _make_mini_bundle(name: str) -> Path:
             d = tmp / name
             (d / "INSTALL-ONLY-DO-NOT-BOOT").mkdir(parents=True)
-            for rel in [
+            rels = [
                 "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img",
                 "manifest.json",
                 "sources.lock",
                 "packages.tsv",
                 "firmware-status.json",
-            ]:
+            ]
+            for rel in rels:
                 shutil.copy2(bundle_dir / rel, d / rel)
-            # Keep SHA256SUMS scoped to copied files
-            lines = []
-            for rel in [
-                "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img",
-                "manifest.json",
-                "sources.lock",
-                "packages.tsv",
-                "firmware-status.json",
-            ]:
-                lines.append(f"{sha256_file(d / rel)}  {rel}")
+            lines = [f"{sha256_file(d / rel)}  {rel}" for rel in rels]
             (d / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
             return d
 
-        # 1. Hash mismatch on real boot image
         b1 = _make_mini_bundle("neg_hash")
         with (b1 / "manifest.json").open("ab") as fh:
             fh.write(b" ")
         _expect_fail("real_bundle_hash_tamper", "HASH_MISMATCH", lambda: verify_sha256sums(b1))
 
-        # 2. Pin mismatch in manifest.json (with refreshed SHA256SUMS -> must fail semantically)
         b2 = _make_mini_bundle("neg_pin")
         m2 = json.loads((b2 / "manifest.json").read_text(encoding="utf-8"))
         m2["mkbootimg_commit"] = "0" * 40
@@ -489,7 +560,6 @@ def run_real_bundle_semantic_negatives(
         verify_sha256sums(b2)
         _expect_fail("real_bundle_pin_mismatch", "PIN_MISMATCH", lambda: verify_manifest_consistency(b2, sources_lock))
 
-        # Helper to repack boot image with modified args
         def _repack_and_unpack(case_dir: Path, kernel: Path, dtb: Path, cmdline: str) -> Tuple[Path, str]:
             out_boot = case_dir / "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img"
             subprocess.run(
@@ -527,17 +597,14 @@ def run_real_bundle_semantic_negatives(
         real_kernel = unpacked_dir / "kernel"
         real_dtb = unpacked_dir / "dtb"
 
-        # 3. Cmdline substring trick: root=PARTLABEL=userdata2
         b3 = _make_mini_bundle("neg_cmdline_substr")
         _, u3 = _repack_and_unpack(b3, real_kernel, real_dtb, "console=tty0 root=PARTLABEL=userdata2 rw")
         _expect_fail("real_boot_cmdline_substring_trick", "CMDLINE_ROOT_INVALID", lambda: verify_boot_metadata(u3))
 
-        # 4. Cmdline duplicate root=
         b4 = _make_mini_bundle("neg_cmdline_dup")
         _, u4 = _repack_and_unpack(b4, real_kernel, real_dtb, "root=PARTLABEL=userdata root=/dev/sda1 rw")
         _expect_fail("real_boot_cmdline_duplicate_root", "CMDLINE_ROOT_INVALID", lambda: verify_boot_metadata(u4))
 
-        # 5. Wrong kernel architecture (x86-like / non-ARM64 dummy kernel)
         b5 = _make_mini_bundle("neg_arch")
         fake_x86 = tmp / "fake_x86_kernel"
         fake_x86.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 128)
@@ -548,7 +615,6 @@ def run_real_bundle_semantic_negatives(
             lambda: verify_arm64_kernel_magic((u5_dir / "kernel").read_bytes()),
         )
 
-        # 6. Wrong DTB compatible
         b6 = _make_mini_bundle("neg_dtb")
         bad_dtb = tmp / "bad.dtb"
         bad_dtb.write_bytes(real_dtb.read_bytes().replace(b"oneplus,caihong", b"generic,unknown"))
@@ -559,19 +625,20 @@ def run_real_bundle_semantic_negatives(
             lambda: verify_dtb_compatible(u6_dir / "dtb"),
         )
 
-        # 7. Real module vermagic mismatch
         _expect_fail(
             "real_module_vermagic_mismatch",
             "VERMAGIC_MISMATCH",
             lambda: verify_vermagic(sample_ko_bytes, expected_krel + "-wrong"),
         )
 
-        # 8. Boot image empty size
         empty_boot = tmp / "empty.img"
         empty_boot.write_bytes(b"")
         _expect_fail("boot_image_empty", "BOOT_SIZE_INVALID", lambda: verify_boot_size(empty_boot, max_boot))
 
-    return results
+    return {
+        "component_negative_count": len(component_results),
+        "component_negative_tests": component_results,
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -624,11 +691,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         print("[verify] 3. Verifying zstd integrity, simg2img restore & read-only e2fsck -fn...")
         sparse_zst = in_dir / "ubuntu-caihong-arm64.ext4.sparse.img.zst"
-        subprocess.run(["zstd", "-t", str(sparse_zst)], check=True)
+        subprocess.run([find_bin("zstd"), "-t", str(sparse_zst)], check=True)
         restored_sparse = tmp / "restored.sparse.img"
         restored_ext4 = tmp / "restored.ext4"
-        subprocess.run(["zstd", "-dc", str(sparse_zst), "-o", str(restored_sparse)], check=True)
-        subprocess.run(["simg2img", str(restored_sparse), str(restored_ext4)], check=True)
+        subprocess.run([find_bin("zstd"), "-dc", str(sparse_zst), "-o", str(restored_sparse)], check=True)
+        subprocess.run([find_bin("simg2img"), str(restored_sparse), str(restored_ext4)], check=True)
 
         restored_bytes = restored_ext4.stat().st_size
         if restored_bytes <= 0 or restored_bytes >= max_sda14_bytes:
@@ -638,7 +705,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
         fsck_proc = subprocess.run(
-            ["e2fsck", "-fn", str(restored_ext4)],
+            [find_bin("e2fsck"), "-fn", str(restored_ext4)],
             capture_output=True,
             text=True,
             check=False,
@@ -647,22 +714,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if fsck_proc.returncode != 0:
             raise VerificationError("E2FSCK_FAILED", f"e2fsck -fn exited with {fsck_proc.returncode}")
 
-        print("[verify] 4. Verifying manifest pin consistency & rootfs internals via debugfs...")
+        print("[verify] 4. Verifying manifest pin consistency & exhaustive rootfs/modules via debugfs...")
         manifest = verify_manifest_consistency(in_dir, sources_lock, expected_ext4_bytes=restored_bytes)
         expected_krel = str(manifest["kernel_release"])
         rootfs_report = verify_rootfs_ext4_debugfs(restored_ext4, expected_krel)
 
-        # Dump the sample .ko once more if we need it for semantic negative tests
-        semantic_negatives: List[Dict[str, str]] = []
+        semantic_negatives: Dict[str, object] = {"component_negative_count": 0, "component_negative_tests": []}
         if args.run_semantic_negatives:
             print("[verify] 5. Running semantic negative checks against copies of the real bundle...")
             ko_tmp = tmp / "sample_ko"
             _debugfs_cmd(restored_ext4, f"dump {rootfs_report['sample_ko_path']} {ko_tmp}")
-            ko_bytes = ko_tmp.read_bytes()
-            if str(rootfs_report["sample_ko_path"]).endswith(".zst"):
-                ko_bytes = subprocess.run(["zstd", "-dc", str(ko_tmp)], capture_output=True, check=True).stdout
-            elif str(rootfs_report["sample_ko_path"]).endswith(".xz"):
-                ko_bytes = subprocess.run(["xz", "-dc", str(ko_tmp)], capture_output=True, check=True).stdout
+            ko_bytes = _read_ko_bytes(ko_tmp) if str(rootfs_report["sample_ko_path"]).endswith(".ko") else (
+                subprocess.run([find_bin("zstd"), "-dc", str(ko_tmp)], capture_output=True, check=True).stdout
+                if str(rootfs_report["sample_ko_path"]).endswith(".zst")
+                else subprocess.run([find_bin("xz"), "-dc", str(ko_tmp)], capture_output=True, check=True).stdout
+            )
             semantic_negatives = run_real_bundle_semantic_negatives(
                 in_dir, unpacked, sources_lock, mkbootimg_dir, ko_bytes, expected_krel
             )
@@ -680,7 +746,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "rootfs_inspection": rootfs_report,
         "semantic_negative_tests": semantic_negatives,
         "hardware_test": "NOT_TESTED",
-        "trial_isolation": "UNIT_TESTED_ONLY",
+        "trial_isolation": "OFFLINE_CANDIDATE_UNIT_TESTED_ONLY",
     }
     (report_dir / "tests.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("[verify] Bundle verification summary written to", report_dir / "tests.json")

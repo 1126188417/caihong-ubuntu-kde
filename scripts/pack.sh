@@ -101,10 +101,21 @@ cp README-先读.md "$OUT_DIR/INSTALL-ONLY-DO-NOT-BOOT/README-严禁直接启动
 cp docs/RECOVERY.md "$OUT_DIR/RECOVERY.md"
 cp docs/KNOWN-ISSUES.md "$OUT_DIR/KNOWN-ISSUES.md"
 cp docs/TRIAL-USB-DESIGN.md "$OUT_DIR/TRIAL-USB-DESIGN.md"
+cp overlay/usr/share/caihong/firmware-manifest.json "$OUT_DIR/firmware-manifest.json"
 cp scripts/local-firmware-import.sh "$OUT_DIR/local-firmware-import.sh"
 cp scripts/firmware_tool.py "$OUT_DIR/firmware_tool.py"
+cp scripts/verify.sh "$OUT_DIR/verify.sh"
+cp scripts/verify_bundle.py "$OUT_DIR/verify_bundle.py"
 cp scripts/trial-usb-select.sh "$OUT_DIR/trial-usb-select.sh"
 cp scripts/trial_usb_guard.py "$OUT_DIR/trial_usb_guard.py"
+mkdir -p "$OUT_DIR/trial-usb"
+cp trial-usb/initramfs-trial-usb-init.sh "$OUT_DIR/trial-usb/initramfs-trial-usb-init.sh"
+mkdir -p "$OUT_DIR/tools/mkbootimg"
+cp "$WORK_DIR/mkbootimg/mkbootimg.py" "$WORK_DIR/mkbootimg/unpack_bootimg.py" "$OUT_DIR/tools/mkbootimg/"
+if [[ -d "$WORK_DIR/mkbootimg/gki" ]]; then
+  cp -r "$WORK_DIR/mkbootimg/gki" "$OUT_DIR/tools/mkbootimg/gki"
+fi
+echo "$MKBOOTIMG_SHA" > "$OUT_DIR/tools/mkbootimg/MKBOOTIMG_COMMIT"
 cp "$KCAND/ufs-source-audit.txt" "$OUT_DIR/candidate-ufs-audit.txt"
 cp "$KCTRL/ufs-source-audit.txt" "$OUT_DIR/control-ufs-audit.txt"
 cp "$KCAND/applied-patches.txt" "$OUT_DIR/applied-patches.txt"
@@ -124,9 +135,13 @@ manifest = {
     "mkbootimg_commit": mkboot_sha,
     "boot_cmdline": cmdline,
     "ext4_raw_bytes": int(raw_bytes),
-    "firmware_missing_count": fw["missing_required_count"],
+    "firmware_missing_count": fw["missing_count"],
+    "firmware_missing_required_count": fw["missing_required_count"],
+    "firmware_verified_required_count": fw["verified_required_count"],
+    "firmware_unverified_required_count": fw["unverified_required_count"],
+    "firmware_strict_ready": fw["strict_ready"],
     "dtb_firmware_audit_passed": dtb_audit["passed"],
-    "dev_incomplete": fw["missing_required_count"] > 0,
+    "dev_incomplete": not fw["strict_ready"],
     "hardware_test": "NOT_TESTED",
     "device_write_authorized": False,
 }

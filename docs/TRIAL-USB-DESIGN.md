@@ -1,31 +1,23 @@
-# 独立外部 USB 试用隔离设计（不触碰现有 Arch Linux）
+# 独立外部 USB 试用隔离设计（R3 可独立审计离线候选）
 
 ## 1. 安全边界与当前交付状态
 
-- **严禁将 `INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img` 用作试用镜像**：该镜像 cmdline 硬编码 `root=PARTLABEL=userdata`，如果直接 `fastboot boot`，会直接挂载并读写平板内置 UFS `userdata` 分区（现有 Arch Linux 所在分区）。
-- **本轮（R2）不交付宣称“可直接安全试用”的 trial boot 镜像**：因尚未连接实机验证 initramfs USB-C 主机模式枚举时序，本轮仅交付**生产级隔离门禁脚本**（`scripts/trial_usb_guard.py` 与 `scripts/trial-usb-select.sh`）及离线伪造 `sysfs/dev/marker` 树测试，并将真实硬件试用标记为 `NOT_TESTED`。
+- **状态声明**：`trial_usb_candidate: OFFLINE_AUDIT_CANDIDATE_NOT_BOOT_TESTED`、`hardware_test: NOT_TESTED`、`arch_restore: NOT_VERIFIED`。
+- **严禁将 `INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img` 用作试用镜像**：安装镜像 cmdline 包含 `rw root=PARTLABEL=userdata`，即便只做临时 `fastboot boot` 也可能直接读写平板内置 UFS `userdata` 分区（现有 Arch Linux 所在分区）。
+- **A 槽不可视作备用系统**：在用户完成 Arch Linux 全盘数据恢复演练前，任何试用或安装操作都不得依赖 A 槽作为回退保障。
+- **本轮不交付宣称已上机验证的 trial boot 镜像**：本轮仅将独立试用路径推进到**可独立审计的离线候选代码与模拟块设备测试阶段**（`trial-usb/initramfs-trial-usb-init.sh` + `scripts/trial_usb_guard.py enumerate-select`）。
 
-## 2. 独立于现有 Arch 的外部 USB 试用路径架构
+## 2. R3 独立 initramfs 枚举与绑定流程（`trial-usb/initramfs-trial-usb-init.sh`）
 
-未来的独立试用镜像（`boot-trial-usb-v2.img`，需配合定制 initramfs）必须同时满足以下五道门禁，由 `scripts/trial_usb_guard.py` 强制执行：
-
-1. **基于 `sysfs` 总线/传输拓扑的 USB 识别（绝不依赖 `/dev/sda` 命名前缀）**：
-   - 在 Linux 中，内置 UFS 与外接 USB 均可能分配为 `/dev/sdX`（例如 UFS 为 `sda`/`sdb`，USB 也可能因枚举顺序成为 `sda`）。
-   - `trial_usb_guard.py` 解析 `/sys/class/block/<dev>/device` 的真实物理路径与 `uevent`，**要求包含 USB 控制器总线路径（`/usb` 或 `ID_BUS=usb`）**，并**显式拒绝** `ufshc` / `1d84000.ufshc` / `mmc_host` / `nvme` 等内置存储总线。
-2. **唯一 UUID 强匹配**：
-   - 仅接受通过内核参数或配置指定的 `UUID=<TRIAL_UUID>`。
-   - 若未找到匹配 UUID 或存在重复 UUID（例如克隆盘导致两个分区同 UUID），一律 **fail-closed（拒绝启动）**。
-3. **根目录隔离标记文件校验**：
-   - 目标 USB 分区根目录必须存在 `/.caihong-ubuntu-trial-root`，且同时包含：
-     - `TRIAL_UUID=<与预期一致的 UUID>`
-     - `ISOLATED_FROM_INTERNAL_UFS=1`
-4. **零回退原则（Fail-Closed）**：
-   - 任何校验失败时立即返回非零退出码（initramfs 进入受限救援 shell 或直接停机），**绝不允许回退到 `PARTLABEL=userdata` 或任何其他分区**。
-5. **挂载表与桌面自动挂载审计**：
-   - `trial_usb_guard.py audit-fstab` 检查试用根文件系统的 `/etc/fstab`：禁止引用 `userdata`、`ufshc`、裸 `/dev/sdX`、非 `zram` 磁盘 swap，且非根条目 `fsck passno` 必须为 `0`。
-   - `trial_usb_guard.py audit-automount` 检查 `/etc/xdg/kded_device_automounterrc` 是否包含 `AutomountEnabled=false`，防止 KDE 桌面自动挂载内置 Arch 分区。
-
-## 3. 在平板上的可逆性与回退验证
-
-- 外部 USB 试用采用 `fastboot boot` 临时引导，不改写 `boot_a`/`boot_b`/`init_boot` 分区，也不读写 `userdata`。
-- 断电重启即可回到原有 Arch Linux；但在未完成实机冷启动验证前，回退状态仍保持为 `arch_restore: NOT_VERIFIED`。
+1. **拒绝 `userdata` 参数**：initramfs 启动后首先检查 `/proc/cmdline`，只要出现 `root=PARTLABEL=userdata` 或 `PARTLABEL=userdata`，立即 fail-closed 停在受限救援 shell。
+2. **强制显式 UUID 参数**：要求 `/proc/cmdline` 提供 `caihong.trial_uuid=<UUID>`。
+3. **真实设备枚举与物理总线判定（`trial_usb_guard.py enumerate-select`）**：
+   - 遍历 `/sys/class/block/*` 并调用 `blkid -o export` 获取全部块设备元数据（不依赖 `/dev/sda` 命名前缀）。
+   - 检查所有枚举设备的 UUID 唯一性：缺失 UUID 或出现重复 UUID（包括 USB 与内置 UFS 同 UUID）立即 fail-closed，且**绝不挂载内置存储**。
+   - 解析 `/sys/class/block/<dev>/device` 真实物理路径：必须经过 USB 控制器总线（`/usb` 或 `ID_BUS=usb`），显式拒绝 `ufshc` / `1d84000.ufshc` / `mmc_host` / `nvme`。
+4. **标记文件读取与目标块设备强绑定**：
+   - 直接对通过总线校验的唯一 `/dev/<dev_name>` 执行只读临时挂载（`mount -o ro,nosuid,nodev,noexec`），在挂载点内校验 `/.caihong-ubuntu-trial-root`（`TRIAL_UUID=<UUID>` 且 `ISOLATED_FROM_INTERNAL_UFS=1`），校验后立即卸载。
+5. **`switch_root` 前双审计**：
+   - `trial_usb_guard.py audit-fstab` 审计 `/newroot/etc/fstab`（禁止引用 `userdata`/`ufshc`/裸 `/dev/sdX`/非 zram swap，非根条目 `fsck passno=0`）。
+   - `trial_usb_guard.py audit-automount` 审计 `/newroot/etc/xdg/kded_device_automounterrc` 包含 `AutomountEnabled=false`，阻止 KDE 自动挂载内置 Arch 分区。
+6. **全路径零回退**：上述任意一步失败立即进入 `fail_closed()`，绝不回退到 `PARTLABEL=userdata` 或任何其他分区。

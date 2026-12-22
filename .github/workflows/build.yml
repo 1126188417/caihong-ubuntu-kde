@@ -44,7 +44,7 @@ jobs:
       - name: Install GPG verification keyring
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring
+          sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring e2fsprogs zstd android-sdk-libsparse-utils
 
       - name: Run preflight checks & unit tests
         run: |
