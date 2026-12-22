@@ -117,7 +117,7 @@ if [[ -d trial-usb/policy ]]; then
 fi
 echo "[pack] Building standalone offline-verifiable USB trial initramfs & boot candidate..."
 chmod +x scripts/build-trial-initramfs.sh
-./scripts/build-trial-initramfs.sh   --kernel-candidate "$KCAND"   --rootfs-tar "$ROOTFS_DIR/rootfs-base.tar.zst"   --mkbootimg-dir "$WORK_DIR/mkbootimg"   --out "$OUT_DIR/trial-usb"
+./scripts/build-trial-initramfs.sh   --kernel-candidate "$KCAND"   --rootfs-tar "$ROOTFS_DIR/ubuntu-rootfs.tar.zst"   --mkbootimg-dir "$WORK_DIR/mkbootimg"   --out "$OUT_DIR/trial-usb"
 mkdir -p "$OUT_DIR/tools/mkbootimg"
 cp "$WORK_DIR/mkbootimg/mkbootimg.py" "$WORK_DIR/mkbootimg/unpack_bootimg.py" "$OUT_DIR/tools/mkbootimg/"
 if [[ -d "$WORK_DIR/mkbootimg/gki" ]]; then

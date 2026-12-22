@@ -221,12 +221,24 @@ INITRAMFS_CPIO_ZST="$OUT_DIR/initramfs-trial-usb.cpio.zst"
 # 5. Build standalone trial boot image (strictly separate from install boot-userdata-v2.img)
 TRIAL_CMDLINE="console=tty0 ro caihong.trial_usb=1 systemd.gpt_auto=0 rd.fstab=0"
 TRIAL_BOOT_IMG="$OUT_DIR/boot-trial-usb-v2.img"
+KERNEL_IMG="$KERNEL_CAND/Image"
+[[ -f "$KERNEL_IMG" ]] || KERNEL_IMG="$KERNEL_CAND/Image.gz"
+DTB_IMG="$(find "$KERNEL_CAND" -maxdepth 2 -name '*caihong*.dtb' | head -n1)"
+[[ -f "$KERNEL_IMG" ]] || { echo "ERROR: Kernel Image not found in $KERNEL_CAND" >&2; exit 1; }
+[[ -f "$DTB_IMG" ]] || { echo "ERROR: caihong DTB not found in $KERNEL_CAND" >&2; exit 1; }
+
 python3 "$MKBOOTIMG_DIR/mkbootimg.py" \
   --header_version 2 \
-  --kernel "$KERNEL_CAND/Image.gz" \
-  --ramdisk "$INITRAMFS_CPIO_ZST" \
-  --dtb "$KERNEL_CAND/sm8650-oneplus-caihong.dtb" \
   --pagesize 4096 \
+  --base 0x00000000 \
+  --kernel_offset 0x00008000 \
+  --ramdisk_offset 0x01000000 \
+  --second_offset 0x00f00000 \
+  --tags_offset 0x00000100 \
+  --dtb_offset 0x04000000 \
+  --kernel "$KERNEL_IMG" \
+  --ramdisk "$INITRAMFS_CPIO_ZST" \
+  --dtb "$DTB_IMG" \
   --cmdline "$TRIAL_CMDLINE" \
   -o "$TRIAL_BOOT_IMG"
 
