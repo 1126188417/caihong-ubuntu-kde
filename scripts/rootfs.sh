@@ -49,7 +49,7 @@ mmdebstrap \
   --components="main,universe" \
   --include="$PKG_CSV" \
   --dpkgopt='path-exclude=/usr/share/doc/*' \
-  --customize-hook='chroot "$1" apt-cache show --no-all-versions jq:arm64 > "$1/tmp/caihong-apt-check.txt"' \
+  --customize-hook='chroot "$1" apt-cache show --no-all-versions jq:arm64 > "$1/caihong-apt-check.txt"' \
   "$UBUNTU_SUITE" \
   "$ROOTFS_DIR" \
   "deb ${UBUNTU_MIRROR} ${UBUNTU_SUITE} main universe" \
@@ -79,7 +79,7 @@ done
 # Query from within the target before mmdebstrap cleans package lists.
 test -x "$ROOTFS_DIR/usr/bin/apt-cache"
 test -x "$ROOTFS_DIR/usr/bin/apt-get"
-mv "$ROOTFS_DIR/tmp/caihong-apt-check.txt" "$OUT_DIR/apt-arm64-query-sample.txt"
+mv "$ROOTFS_DIR/caihong-apt-check.txt" "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -Fx 'Architecture: arm64' "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -E '^(Package|Version|Architecture):' "$OUT_DIR/apt-arm64-query-sample.txt"
 chroot "$ROOTFS_DIR" dpkg-query -W apt bluez packagekit plasma-discover plasma-desktop powerdevil fcitx5
