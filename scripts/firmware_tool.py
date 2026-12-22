@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Safe local firmware checker, importer, and offline bundle repacker for caihong.
+"""Safe local firmware checker, importer, and offline dual-root bundle repacker for caihong.
 
-R3 hardening:
+R3-R6 hardening:
 - Strict mode distinguishes file presence from verified trusted origin:
   `PRESENT_UNVERIFIED_ORIGIN` is REJECTED in `--strict` mode (`strict_ready=False`, exit 2).
 - Trusted provenance hashes (`--hashes`) are applied uniformly across `--check`,
@@ -9,9 +9,15 @@ R3 hardening:
   NEVER treated as origin proof.
 - `dev_incomplete` is bound to `not strict_ready` (never just `missing_required_count == 0`).
 - Offline `--repack-bundle` works in a standalone bundle directory with no repo checkout
-  and no internet access: verifies required tools up front, verifies original bundle BEFORE
-  repacking, preserves `dtb-firmware-audit.json` in `SHA256SUMS`, re-verifies the output
-  bundle AFTER repacking (never silently skips verification), and writes a readable report.
+  and no internet access:
+  - verifies required tools up front,
+  - verifies original bundle BEFORE repacking (both `verify_bundle.py` and `verify_trial_candidate.py` when `trial-usb/` is present),
+  - performs equal-strength value-level `compare_ext4_metadata` (uid/gid/mode/special bits/symlink/xattrs/hardlinks) on BOTH install and trial ext4 images,
+  - dynamically sizes ext4 images and checks free blocks & free inodes headroom via `dumpe2fs -h`,
+  - synchronizes both `manifest.json` and `trial-initramfs-manifest.json`,
+  - preserves `dtb-firmware-audit.json` and `kernel-candidate.config` in `SHA256SUMS`,
+  - optionally stages locally verified `adsp.mbn` + `adsp_dtb.mbn` into trial initramfs (`--inject-early-adsp-fw`),
+  - re-verifies BOTH install and trial artifacts AFTER repacking (never silently skips).
 """
 from __future__ import annotations
 
@@ -30,6 +36,10 @@ from typing import Dict, List, Optional, Tuple
 
 
 REQUIRED_REPACK_TOOLS = ("zstd", "simg2img", "img2simg", "mke2fs", "debugfs", "e2fsck")
+EARLY_ADSP_FW_RELS = (
+    "qcom/sm8650/Oneplus/caihong/adsp.mbn",
+    "qcom/sm8650/Oneplus/caihong/adsp_dtb.mbn",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -208,8 +218,6 @@ def check_firmware(
             "status": status,
         })
 
-    # R3 strict policy: ONLY status == "VERIFIED" passes for hardware_required items.
-    # Missing, empty, HASH_MISMATCH, ESCAPE_SYMLINK_ERROR, AND PRESENT_UNVERIFIED_ORIGIN all fail!
     strict_failures = [
         it for it in items_out
         if it.get("hardware_required", True) and it["status"] != "VERIFIED"
@@ -295,12 +303,17 @@ def _find_tool(name: str) -> Optional[str]:
     return None
 
 
-def _ensure_offline_repack_tools(bundle_dir: Path, verify_bundle_py: Optional[Path], mkbootimg_dir: Optional[Path]) -> Tuple[Path, Path]:
+def _ensure_offline_repack_tools(
+    bundle_dir: Path,
+    verify_bundle_py: Optional[Path],
+    mkbootimg_dir: Optional[Path],
+    verify_trial_py: Optional[Path] = None,
+    require_trial_verifier: bool = False,
+) -> Tuple[Path, Path, Optional[Path]]:
     missing_bins = [t for t in REQUIRED_REPACK_TOOLS if _find_tool(t) is None]
     if missing_bins:
         raise RuntimeError(f"Missing required offline repack tools in PATH: {', '.join(missing_bins)}")
 
-    # Locate verify_bundle.py (NEVER silently skip verification)
     script_dir = Path(__file__).resolve().parent
     vb_candidates = [
         p for p in (
@@ -316,7 +329,20 @@ def _ensure_offline_repack_tools(bundle_dir: Path, verify_bundle_py: Optional[Pa
             f"Required offline verifier verify_bundle.py not found (checked {[str(p) for p in vb_candidates]}); refusing to skip verification."
         )
 
-    # Locate local pinned mkbootimg tools (offline, zero network)
+    vt_candidates = [
+        p for p in (
+            verify_trial_py,
+            bundle_dir / "verify_trial_candidate.py",
+            script_dir / "verify_trial_candidate.py",
+            Path("scripts/verify_trial_candidate.py"),
+        ) if p is not None
+    ]
+    vt_path = next((p for p in vt_candidates if p.is_file()), None)
+    if require_trial_verifier and vt_path is None:
+        raise FileNotFoundError(
+            f"Required offline trial verifier verify_trial_candidate.py not found (checked {[str(p) for p in vt_candidates]}); refusing to skip trial verification."
+        )
+
     mk_candidates = [
         p for p in (
             mkbootimg_dir,
@@ -330,7 +356,7 @@ def _ensure_offline_repack_tools(bundle_dir: Path, verify_bundle_py: Optional[Pa
             f"Required offline pinned mkbootimg directory (mkbootimg.py + unpack_bootimg.py) not found "
             f"(checked {[str(p) for p in mk_candidates]}); refusing network fallback."
         )
-    return vb_path, mk_path
+    return vb_path, mk_path, vt_path
 
 
 class StrictFirmwareAcceptanceError(RuntimeError):
@@ -453,6 +479,178 @@ def compare_ext4_metadata(
     }
 
 
+def _compute_ext4_img_mb(stage_dir: Path) -> int:
+    """Dynamically size ext4 image with >=15% + 64 MiB headroom (minimum 32 MiB)."""
+    used_kb = int(subprocess.check_output(["du", "-sk", str(stage_dir)], text=True).split()[0])
+    used_mb = used_kb // 1024
+    return max(32, int(used_mb * 1.15) + 64)
+
+
+def _check_ext4_headroom(ext4_img: Path, label: str) -> Dict[str, object]:
+    """Check rebuilt ext4 free blocks and free inodes headroom via dumpe2fs -h."""
+    dumpe2fs = _find_tool("dumpe2fs")
+    if not dumpe2fs:
+        return {"checked": False, "label": label, "reason": "dumpe2fs unavailable"}
+    sb_out = subprocess.check_output([dumpe2fs, "-h", str(ext4_img)], text=True, stderr=subprocess.STDOUT)
+    def _extract_int(pat: str) -> Optional[int]:
+        m = re.search(pat, sb_out)
+        return int(m.group(1)) if m else None
+
+    block_count = _extract_int(r"Block count:\s*(\d+)")
+    free_blocks = _extract_int(r"Free blocks:\s*(\d+)")
+    inode_count = _extract_int(r"Inode count:\s*(\d+)")
+    free_inodes = _extract_int(r"Free inodes:\s*(\d+)")
+    if free_blocks is not None and free_blocks <= 0:
+        raise RuntimeError(f"Rebuilt {label} ext4 has zero free blocks ({free_blocks}/{block_count})")
+    if free_inodes is not None and free_inodes <= 0:
+        raise RuntimeError(f"Rebuilt {label} ext4 has zero free inodes ({free_inodes}/{inode_count})")
+    return {
+        "checked": True,
+        "label": label,
+        "block_count": block_count,
+        "free_blocks": free_blocks,
+        "inode_count": inode_count,
+        "free_inodes": free_inodes,
+    }
+
+
+def _run_trial_verifier(
+    vt_path: Path,
+    bundle_dir: Path,
+    mk_path: Path,
+    report_path: Path,
+    phase: str,
+) -> Dict[str, object]:
+    """Run verify_trial_candidate.py with explicit strict vs limited-local scope."""
+    trial_dir = bundle_dir / "trial-usb"
+    has_qemu = bool(_find_tool("qemu-aarch64-static") or _find_tool("qemu-aarch64"))
+    bundle_cfg = bundle_dir / "kernel-candidate.config"
+    use_strict = bool(has_qemu and bundle_cfg.is_file())
+
+    cmd = [
+        sys.executable,
+        str(vt_path),
+        "--trial-dir", str(trial_dir),
+        "--mkbootimg-dir", str(mk_path),
+        "--install-boot-img", str(bundle_dir / "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img"),
+        "--require-trial-rootfs",
+        "--report-out", str(report_path),
+    ]
+    if bundle_cfg.is_file():
+        cmd.extend(["--kernel-ref", str(bundle_cfg)])
+    if use_strict:
+        cmd.append("--strict-delivery")
+    else:
+        cmd.append("--limited-local")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{phase} trial candidate verification failed (rc={proc.returncode}):\n"
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def _stage_early_adsp_firmware_in_trial_boot(
+    out_trial_dir: Path,
+    source_dir: Path,
+    trusted_hashes: Dict[str, str],
+    mk_path: Path,
+    tmp: Path,
+) -> Dict[str, object]:
+    """Local-only hook: stage hash-verified adsp.mbn + adsp_dtb.mbn into trial initramfs & rebuild boot image."""
+    cpio_bin = _find_tool("cpio")
+    if not cpio_bin:
+        raise RuntimeError("cpio is required for --inject-early-adsp-fw")
+
+    verified_files: Dict[str, Tuple[Path, str]] = {}
+    for rel_str in EARLY_ADSP_FW_RELS:
+        rel = safe_rel_path(rel_str)
+        src = safe_source_file(source_dir, rel)
+        if src is None:
+            raise StrictFirmwareAcceptanceError(f"Missing required early ADSP firmware for --inject-early-adsp-fw: {rel_str}")
+        expected = trusted_hashes.get(rel_str)
+        if not expected:
+            raise StrictFirmwareAcceptanceError(f"Missing trusted SHA256 hash for early ADSP firmware: {rel_str}")
+        actual = sha256_file(src)
+        if actual != expected.lower():
+            raise StrictFirmwareAcceptanceError(f"SHA256 mismatch for early ADSP firmware {rel_str}: got {actual}, expected {expected}")
+        verified_files[rel_str] = (src, actual)
+
+    cpio_zst = out_trial_dir / "initramfs-trial-usb.cpio.zst"
+    boot_img = out_trial_dir / "boot-trial-usb-v2.img"
+    if not cpio_zst.is_file() or not boot_img.is_file():
+        raise FileNotFoundError(f"Trial initramfs or boot image missing in {out_trial_dir}")
+
+    # 1. Unpack initramfs, stage verified ADSP firmware, repack cpio.zst
+    ir_stage = tmp / "ir-adsp-stage"
+    ir_stage.mkdir()
+    raw_cpio = tmp / "ir-in.cpio"
+    subprocess.run(["zstd", "-dc", str(cpio_zst), "-o", str(raw_cpio)], check=True)
+    with raw_cpio.open("rb") as fh:
+        subprocess.run([cpio_bin, "-id", "--no-absolute-filenames"], stdin=fh, cwd=str(ir_stage), check=True, capture_output=True)
+
+    fw_root = ir_stage / "lib/firmware"
+    for rel_str, (src, _) in verified_files.items():
+        dest = fw_root / rel_str
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        os.chmod(dest, 0o644)
+
+    new_cpio = tmp / "ir-out.cpio"
+    rel_list = subprocess.check_output(["find", ".", "-mindepth", "1"], cwd=str(ir_stage), text=True)
+    sorted_list = "\n".join(sorted(ln for ln in rel_list.splitlines() if ln)) + "\n"
+    with new_cpio.open("wb") as fh_out:
+        subprocess.run(
+            [cpio_bin, "-o", "-H", "newc", "--quiet"],
+            input=sorted_list.encode("utf-8"),
+            stdout=fh_out,
+            cwd=str(ir_stage),
+            check=True,
+        )
+    subprocess.run(["zstd", "-T0", "-9", "-f", str(new_cpio), "-o", str(cpio_zst)], check=True, capture_output=True)
+
+    # 2. Unpack existing trial boot image and rebuild with updated ramdisk using local pinned mkbootimg.py
+    boot_unpacked = tmp / "boot-adsp-unpacked"
+    boot_unpacked.mkdir()
+    up_proc = subprocess.run(
+        [sys.executable, str(mk_path / "unpack_bootimg.py"), "--boot_img", str(boot_img), "--out", str(boot_unpacked)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    m_cmd = re.search(r"command line args:\s*(.*)", up_proc.stdout)
+    cmdline = m_cmd.group(1).strip() if m_cmd else ""
+    subprocess.run(
+        [
+            sys.executable,
+            str(mk_path / "mkbootimg.py"),
+            "--header_version", "2",
+            "--kernel", str(boot_unpacked / "kernel"),
+            "--ramdisk", str(cpio_zst),
+            "--dtb", str(boot_unpacked / "dtb"),
+            "--cmdline", cmdline,
+            "--pagesize", "4096",
+            "--base", "0x00000000",
+            "--kernel_offset", "0x00008000",
+            "--ramdisk_offset", "0x01000000",
+            "--tags_offset", "0x00000100",
+            "--dtb_offset", "0x01f00000",
+            "--output", str(boot_img),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    return {
+        "staged": True,
+        "files": {k: v[1] for k, v in verified_files.items()},
+        "new_initramfs_sha256": sha256_file(cpio_zst),
+        "new_trial_boot_sha256": sha256_file(boot_img),
+    }
+
+
 def repack_bundle(
     bundle_dir: Path,
     source_dir: Path,
@@ -460,8 +658,10 @@ def repack_bundle(
     manifest_path: Path,
     expected_hashes: Optional[Dict[str, str]] = None,
     verify_bundle_py: Optional[Path] = None,
+    verify_trial_py: Optional[Path] = None,
     mkbootimg_dir: Optional[Path] = None,
     strict: bool = True,
+    inject_early_adsp_fw: bool = False,
 ) -> Dict[str, object]:
     bundle_resolved = bundle_dir.resolve()
     out_resolved = ensure_safe_target_root(out_dir)
@@ -470,7 +670,14 @@ def repack_bundle(
     if not bundle_resolved.is_dir():
         raise FileNotFoundError(f"Original bundle directory does not exist: {bundle_resolved}")
 
-    vb_path, mk_path = _ensure_offline_repack_tools(bundle_resolved, verify_bundle_py, mkbootimg_dir)
+    has_trial_dir = (bundle_resolved / "trial-usb").is_dir()
+    vb_path, mk_path, vt_path = _ensure_offline_repack_tools(
+        bundle_resolved,
+        verify_bundle_py,
+        mkbootimg_dir,
+        verify_trial_py=verify_trial_py,
+        require_trial_verifier=has_trial_dir,
+    )
 
     sources_lock = bundle_resolved / "sources.lock"
     if not sources_lock.is_file():
@@ -491,6 +698,10 @@ def repack_bundle(
         "/usr/bin/sudo",
         "/usr/bin/passwd",
         "/usr/bin/ping",
+    ]
+    trial_probe_paths = probe_paths + [
+        "/etc/fstab",
+        "/.caihong-ubuntu-trial-root",
     ]
 
     with tempfile.TemporaryDirectory() as td:
@@ -517,7 +728,14 @@ def repack_bundle(
                 f"{pre_proc.stdout}\n{pre_proc.stderr}"
             )
 
-        # 2. Decompress and extract ext4 rootfs
+        pre_trial_verify: Optional[Dict[str, object]] = None
+        if has_trial_dir:
+            assert vt_path is not None
+            pre_trial_verify = _run_trial_verifier(
+                vt_path, bundle_resolved, mk_path, tmp / "pre-trial-verify.json", "Pre-repack"
+            )
+
+        # 2. Decompress and extract install ext4 rootfs
         sparse_img = tmp / "in.sparse.img"
         raw_img = tmp / "in.ext4"
         stage = tmp / "rootfs-stage"
@@ -539,9 +757,8 @@ def repack_bundle(
                 f"failed_ids={fw_status['strict_failure_ids']}"
             )
 
-        # 4. Rebuild ext4 -> sparse -> zstd
-        used_kb = int(subprocess.check_output(["du", "-sk", str(stage)], text=True).split()[0])
-        img_mb = max(32, (used_kb // 1024) + 64)
+        # 4. Rebuild install ext4 -> sparse -> zstd (dynamic sizing + headroom check + metadata check)
+        img_mb = _compute_ext4_img_mb(stage)
         new_raw = tmp / "out.ext4"
         subprocess.run(["truncate", "-s", f"{img_mb}M", str(new_raw)], check=True)
         subprocess.run(
@@ -549,6 +766,7 @@ def repack_bundle(
             check=True,
             capture_output=True,
         )
+        install_headroom = _check_ext4_headroom(new_raw, "install")
         post_meta = _snapshot_ext4_metadata(new_raw, probe_paths)
         meta_cmp = compare_ext4_metadata(pre_meta, post_meta)
         if not meta_cmp["passed"]:
@@ -573,9 +791,10 @@ def repack_bundle(
 
         # Synchronize paired USB trial rootfs if present (refuse mixing stale trial rootfs with repacked install rootfs!)
         trial_sync_report: Dict[str, object] = {"present": False, "synchronized": False}
+        trial_raw_bytes_out: Optional[int] = None
         trial_zst_in = bundle_resolved / "trial-usb" / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
         trial_manifest_in = bundle_resolved / "trial-usb" / "trial-initramfs-manifest.json"
-        if trial_zst_in.is_file() or trial_manifest_in.is_file():
+        if has_trial_dir or trial_zst_in.is_file() or trial_manifest_in.is_file():
             if not trial_zst_in.is_file() or not trial_manifest_in.is_file():
                 raise RuntimeError(
                     "Refusing to mix stale trial artifacts: trial-usb rootfs image or trial-initramfs-manifest.json is incomplete."
@@ -597,6 +816,7 @@ def repack_bundle(
                     raise RuntimeError(
                         f"Refusing to mix mismatched trial rootfs: ext4 superblock UUID != manifest trial_uuid ({trial_uuid})"
                     )
+            t_pre_meta = _snapshot_ext4_metadata(t_raw_in, trial_probe_paths)
             subprocess.run([_find_tool("debugfs") or "debugfs", "-R", f"rdump / {t_stage}", str(t_raw_in)], check=True)
 
             t_fw_report = import_firmware(source_dir, t_stage, manifest_path, expected_hashes=expected_hashes)
@@ -606,8 +826,7 @@ def repack_bundle(
                     f"Strict firmware acceptance failed on paired USB trial rootfs: failed_ids={t_fw_status['strict_failure_ids']}"
                 )
 
-            t_used_kb = int(subprocess.check_output(["du", "-sk", str(t_stage)], text=True).split()[0])
-            t_img_mb = max(32, (t_used_kb // 1024) + 64)
+            t_img_mb = _compute_ext4_img_mb(t_stage)
             t_raw_out = tmp / "trial-out.ext4"
             subprocess.run(["truncate", "-s", f"{t_img_mb}M", str(t_raw_out)], check=True)
             subprocess.run(
@@ -623,6 +842,24 @@ def repack_bundle(
                 check=True,
                 capture_output=True,
             )
+            trial_headroom = _check_ext4_headroom(t_raw_out, "trial")
+            t_post_meta = _snapshot_ext4_metadata(t_raw_out, trial_probe_paths)
+            t_meta_cmp = compare_ext4_metadata(t_pre_meta, t_post_meta)
+            if not t_meta_cmp["passed"]:
+                raise RuntimeError(
+                    f"Trial ext4 metadata round-trip verification failed ({len(t_meta_cmp['diffs'])} diff(s)): "
+                    + json.dumps(t_meta_cmp["diffs"], ensure_ascii=False)
+                )
+
+            early_adsp_report: Dict[str, object] = {"staged": False}
+            if inject_early_adsp_fw:
+                early_adsp_report = _stage_early_adsp_firmware_in_trial_boot(
+                    out_resolved / "trial-usb", source_dir, expected_hashes or {}, mk_path, tmp
+                )
+                t_manifest["initramfs_sha256"] = early_adsp_report["new_initramfs_sha256"]
+                t_manifest["early_adsp_firmware_staged"] = True
+
+            trial_raw_bytes_out = t_raw_out.stat().st_size
             t_zst_out = out_resolved / "trial-usb" / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
             subprocess.run(["zstd", "-T0", "-9", "-f", str(t_raw_out), "-o", str(t_zst_out)], check=True, capture_output=True)
             t_manifest["trial_rootfs_bytes"] = t_zst_out.stat().st_size
@@ -637,8 +874,12 @@ def repack_bundle(
                 "present": True,
                 "synchronized": True,
                 "trial_uuid": trial_uuid,
+                "trial_rootfs_raw_bytes": trial_raw_bytes_out,
                 "trial_rootfs_sha256": t_manifest["trial_rootfs_sha256"],
                 "firmware_strict_ready": t_fw_status["strict_ready"],
+                "metadata_roundtrip": t_meta_cmp,
+                "ext4_headroom": trial_headroom,
+                "early_adsp_firmware": early_adsp_report,
             }
 
         out_zst = out_resolved / "ubuntu-caihong-arm64.ext4.sparse.img.zst"
@@ -650,6 +891,8 @@ def repack_bundle(
         )
         orig_manifest = json.loads((bundle_resolved / "manifest.json").read_text(encoding="utf-8"))
         orig_manifest["ext4_raw_bytes"] = new_raw.stat().st_size
+        if trial_raw_bytes_out is not None:
+            orig_manifest["trial_rootfs_raw_bytes"] = trial_raw_bytes_out
         orig_manifest["firmware_missing_count"] = fw_status["missing_count"]
         orig_manifest["firmware_missing_required_count"] = fw_status["missing_required_count"]
         orig_manifest["firmware_verified_required_count"] = fw_status["verified_required_count"]
@@ -661,7 +904,7 @@ def repack_bundle(
             encoding="utf-8",
         )
 
-        # 5. Regenerate SHA256SUMS preserving dtb-firmware-audit.json and all original hashed files
+        # 5. Regenerate SHA256SUMS preserving dtb-firmware-audit.json, kernel-candidate.config, and all original hashed files
         orig_sums = (bundle_resolved / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
         orig_hashed_rels = [ln.split(None, 1)[1].lstrip("*").strip() for ln in orig_sums if ln.strip()]
         required_rels = [
@@ -672,6 +915,11 @@ def repack_bundle(
             "packages.tsv",
             "firmware-status.json",
             "dtb-firmware-audit.json",
+            "kernel-candidate.config",
+            "trial-usb/boot-trial-usb-v2.img",
+            "trial-usb/initramfs-trial-usb.cpio.zst",
+            "trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst",
+            "trial-usb/trial-initramfs-manifest.json",
         ]
         ordered_rels: List[str] = []
         for rel in orig_hashed_rels + required_rels:
@@ -701,6 +949,13 @@ def repack_bundle(
                 f"{post_proc.stdout}\n{post_proc.stderr}"
             )
 
+        post_trial_verify: Optional[Dict[str, object]] = None
+        if has_trial_dir:
+            assert vt_path is not None
+            post_trial_verify = _run_trial_verifier(
+                vt_path, out_resolved, mk_path, tmp / "post-trial-verify.json", "Post-repack"
+            )
+
         post_verify_json = json.loads((post_report_dir / "tests.json").read_text(encoding="utf-8"))
         repack_summary = {
             "repack_status": "PASSED",
@@ -709,9 +964,12 @@ def repack_bundle(
             "output_bundle": str(out_resolved),
             "hashed_files": ordered_rels,
             "dtb_audit_preserved_in_sha256sums": "dtb-firmware-audit.json" in ordered_rels,
+            "install_ext4_headroom": install_headroom,
             "metadata_roundtrip": meta_cmp,
             "firmware_import": report,
             "trial_rootfs_sync": trial_sync_report,
+            "pre_trial_verify_scope": pre_trial_verify.get("verification_scope") if pre_trial_verify else None,
+            "post_trial_verify_scope": post_trial_verify.get("verification_scope") if post_trial_verify else None,
             "post_verify": post_verify_json,
         }
         (out_resolved / "repack-verify-report.json").write_text(
@@ -722,7 +980,7 @@ def repack_bundle(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Safe local firmware checker, importer, and offline bundle repacker.")
+    ap = argparse.ArgumentParser(description="Safe local firmware checker, importer, and offline dual-root bundle repacker.")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Read-only firmware check (default)")
     mode.add_argument("--import", dest="do_import", action="store_true", help="Import firmware into offline rootfs copy")
@@ -735,7 +993,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--manifest", type=Path, default=None, help="Path to firmware-manifest.json (auto-resolved from bundle/script if omitted)")
     ap.add_argument("--hashes", type=Path, default=None, help="Trusted origin SHA256 map JSON ({rel_path: sha256_hex}); required for --strict acceptance")
     ap.add_argument("--verify-bundle-py", type=Path, default=None, help="Path to verify_bundle.py (auto-resolved from bundle/script)")
+    ap.add_argument("--verify-trial-py", type=Path, default=None, help="Path to verify_trial_candidate.py (auto-resolved from bundle/script)")
     ap.add_argument("--mkbootimg-dir", type=Path, default=None, help="Path to offline pinned mkbootimg tools dir (auto-resolved from bundle/tools/mkbootimg)")
+    ap.add_argument("--inject-early-adsp-fw", action="store_true", help="Local-only hook: stage hash-verified adsp.mbn + adsp_dtb.mbn into trial initramfs & rebuild boot-trial-usb-v2.img")
     args = ap.parse_args(argv)
 
     trusted_hashes = load_trusted_hashes(args.hashes)
@@ -753,7 +1013,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.repack_bundle:
         if not args.bundle or not args.source or not args.out:
             ap.error("--repack-bundle requires --bundle, --source, and --out")
-        # Delivery repack ALWAYS enforces strict origin verification by default
         res = repack_bundle(
             args.bundle,
             args.source,
@@ -761,8 +1020,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             manifest_path,
             expected_hashes=trusted_hashes,
             verify_bundle_py=args.verify_bundle_py,
+            verify_trial_py=args.verify_trial_py,
             mkbootimg_dir=args.mkbootimg_dir,
             strict=True,
+            inject_early_adsp_fw=args.inject_early_adsp_fw,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res["firmware_import"]["firmware_status"]["strict_ready"]:

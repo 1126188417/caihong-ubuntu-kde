@@ -9,8 +9,10 @@
 #   2. Refuses to boot if /proc/cmdline contains root=PARTLABEL=userdata.
 #   3. Requires a UNIQUE, valid RFC-4122 caihong.trial_uuid=<UUID> kernel parameter
 #      (rejects missing, duplicate, or malformed UUID before touching any device).
-#   4. Loads only required modular USB/PHY/SCSI/ext4 drivers if listed in
-#      /etc/trial-initramfs-modules.list (real initramfs mode only).
+#   4. Loads required early-boot modular drivers listed in
+#      /etc/trial-initramfs-modules.list BEFORE USB enumeration; fails closed if
+#      modprobe, modules.dep, or any required module fails to load (built-in
+#      drivers require no list entry and skip modprobe cleanly).
 #   5. Uses sysfs-first USB bus filtering (zero blkid reads on internal UFS),
 #      handles delayed USB enumeration, and rejects duplicate UUID / non-USB.
 #   6. Mounts verified USB root strictly READ-ONLY with ext4 `ro,noload` FIRST
@@ -39,6 +41,8 @@ UMOUNT_CMD="${TRIAL_UMOUNT_CMD:-umount}"
 SWITCH_ROOT_CMD="${TRIAL_SWITCH_ROOT_CMD:-switch_root}"
 MODPROBE_CMD="${TRIAL_MODPROBE_CMD:-modprobe}"
 MODULES_LIST="${TRIAL_MODULES_LIST:-/etc/trial-initramfs-modules.list}"
+MODULES_ROOT="${TRIAL_MODULES_ROOT:-/lib/modules}"
+KREL_OVERRIDE="${TRIAL_KREL:-}"
 MAX_WAIT="${TRIAL_MAX_WAIT:-15}"
 SLEEP_SECS="${TRIAL_SLEEP_SECS:-1}"
 TEST_MODE="${TRIAL_TEST_MODE:-0}"
@@ -118,15 +122,32 @@ if ! printf '%s\n' "$TRIAL_UUID" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9
   fail_closed "INVALID_TRIAL_UUID" "Malformed caihong.trial_uuid value: $TRIAL_UUID"
 fi
 
-# Step 2b: Load modular USB/PHY/SCSI/ext4 drivers before enumeration when present
-if [ "$TEST_MODE" != "1" ] && [ -s "$MODULES_LIST" ]; then
-  if command -v "$MODPROBE_CMD" >/dev/null 2>&1 || [ -x "$MODPROBE_CMD" ]; then
-    while IFS= read -r mod_name; do
-      case "$mod_name" in
-        ""|\#*) continue ;;
-      esac
-      "$MODPROBE_CMD" "$mod_name" 2>/dev/null || true
-    done < "$MODULES_LIST"
+# Step 2b: Load required early-boot modular drivers BEFORE USB enumeration (fail-closed on any error)
+# Built-in drivers leave MODULES_LIST empty and skip modprobe cleanly.
+if [ -f "$MODULES_LIST" ]; then
+  REQ_MODS=""
+  while IFS= read -r raw_mod; do
+    mod_name="$(printf '%s' "$raw_mod" | awk '{print $1}')"
+    case "$mod_name" in
+      ""|\#*) continue ;;
+    esac
+    REQ_MODS="${REQ_MODS} ${mod_name}"
+  done < "$MODULES_LIST"
+
+  if [ -n "$REQ_MODS" ]; then
+    MODPROBE_BIN="$(printf '%s' "$MODPROBE_CMD" | awk '{print $1}')"
+    if ! command -v "$MODPROBE_BIN" >/dev/null 2>&1 && [ ! -x "$MODPROBE_BIN" ]; then
+      fail_closed "MODPROBE_MISSING" "Required modular early-boot drivers listed ($REQ_MODS) but modprobe not found: $MODPROBE_BIN"
+    fi
+    ACTIVE_KREL="${KREL_OVERRIDE:-$(uname -r 2>/dev/null || true)}"
+    if [ -z "$ACTIVE_KREL" ] || [ ! -f "$MODULES_ROOT/$ACTIVE_KREL/modules.dep" ]; then
+      fail_closed "MODULES_DEP_MISSING" "Missing kernel module index $MODULES_ROOT/$ACTIVE_KREL/modules.dep for required modules:$REQ_MODS"
+    fi
+    for mod_name in $REQ_MODS; do
+      if ! $MODPROBE_CMD "$mod_name" 2>"$ERR_LOG"; then
+        fail_closed "MODULE_LOAD_FAILED" "Failed to load required early-boot module '$mod_name': $(cat "$ERR_LOG" 2>/dev/null || true)"
+      fi
+    done
   fi
 fi
 

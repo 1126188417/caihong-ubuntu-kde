@@ -240,19 +240,34 @@ mod_list_file = Path(sys.argv[5])
 out_json = Path(sys.argv[6])
 work_dir = Path(sys.argv[7])
 
-# Map kernel config symbols -> candidate module stem patterns when built as =m
+# Board-matched sm8650-oneplus-caihong.dts USB-C / PHY / Storage / ext4 / Type-C / GLINK / ADSP symbols
+# Only board-required early-boot USB/PHY/SCSI/ext4 symbols trigger modprobe bundling when =m.
+required_early_configs = {
+    "CONFIG_USB",
+    "CONFIG_USB_DWC3",
+    "CONFIG_USB_DWC3_QCOM",
+    "CONFIG_USB_XHCI_HCD",
+    "CONFIG_USB_XHCI_PLATFORM",
+    "CONFIG_PHY_QCOM_QMP_COMBO",
+    "CONFIG_PHY_SNPS_EUSB2",
+    "CONFIG_PHY_QCOM_EUSB2_REPEATER",
+    "CONFIG_SCSI",
+    "CONFIG_BLK_DEV_SD",
+    "CONFIG_USB_STORAGE",
+    "CONFIG_EXT4_FS",
+}
 config_to_mod_stems = {
     "CONFIG_USB": ["usbcore", "usb-common"],
     "CONFIG_USB_DWC3": ["dwc3"],
     "CONFIG_USB_DWC3_QCOM": ["dwc3-qcom"],
     "CONFIG_USB_XHCI_HCD": ["xhci-hcd"],
     "CONFIG_USB_XHCI_PLATFORM": ["xhci-plat-hcd"],
-    "CONFIG_PHY_QCOM_QMP_USB": ["phy-qcom-qmp-usb", "phy-qcom-qmp-combo"],
-    "CONFIG_PHY_QCOM_SNPS_FEMTO_V2": ["phy-qcom-snps-femto-v2"],
+    "CONFIG_PHY_QCOM_QMP_COMBO": ["phy-qcom-qmp-combo"],
+    "CONFIG_PHY_SNPS_EUSB2": ["phy-snps-eusb2"],
+    "CONFIG_PHY_QCOM_EUSB2_REPEATER": ["phy-qcom-eusb2-repeater"],
     "CONFIG_SCSI": ["scsi_mod", "scsi_common"],
     "CONFIG_BLK_DEV_SD": ["sd_mod"],
     "CONFIG_USB_STORAGE": ["usb-storage"],
-    "CONFIG_USB_UAS": ["uas"],
     "CONFIG_EXT4_FS": ["ext4", "jbd2", "mbcache"],
 }
 
@@ -260,12 +275,32 @@ driver_keys = [
     "CONFIG_BLK_DEV_INITRD",
     "CONFIG_RD_ZSTD",
     "CONFIG_USB",
+    "CONFIG_USB_OTG",
     "CONFIG_USB_DWC3",
+    "CONFIG_USB_DWC3_DUAL_ROLE",
     "CONFIG_USB_DWC3_QCOM",
     "CONFIG_USB_XHCI_HCD",
     "CONFIG_USB_XHCI_PLATFORM",
+    "CONFIG_PHY_QCOM_QMP",
+    "CONFIG_PHY_QCOM_QMP_COMBO",
     "CONFIG_PHY_QCOM_QMP_USB",
-    "CONFIG_PHY_QCOM_SNPS_FEMTO_V2",
+    "CONFIG_PHY_SNPS_EUSB2",
+    "CONFIG_PHY_QCOM_EUSB2_REPEATER",
+    "CONFIG_SPMI",
+    "CONFIG_SPMI_MSM_PMIC_ARB",
+    "CONFIG_MFD_SPMI_PMIC",
+    "CONFIG_REGULATOR_QCOM_SPMI",
+    "CONFIG_REGULATOR_QCOM_RPMH",
+    "CONFIG_TYPEC",
+    "CONFIG_TYPEC_UCSI",
+    "CONFIG_UCSI_PMIC_GLINK",
+    "CONFIG_TYPEC_MUX_WCD939X_USBSS",
+    "CONFIG_QCOM_PMIC_GLINK",
+    "CONFIG_RPMSG_QCOM_GLINK",
+    "CONFIG_RPMSG_QCOM_GLINK_SMEM",
+    "CONFIG_REMOTEPROC",
+    "CONFIG_QCOM_Q6V5_PAS",
+    "CONFIG_QCOM_Q6V5_ADSP",
     "CONFIG_SCSI",
     "CONFIG_BLK_DEV_SD",
     "CONFIG_USB_STORAGE",
@@ -289,7 +324,7 @@ if kconfig_str and Path(kconfig_str).is_file():
 else:
     driver_status = {k: "config_unavailable" for k in driver_keys}
 
-modular_configs = [k for k, v in driver_status.items() if v == "m"]
+modular_configs = [k for k, v in driver_status.items() if k in required_early_configs and v == "m"]
 copied_mods = []
 modprobe_order = []
 missing_modular_deps = []

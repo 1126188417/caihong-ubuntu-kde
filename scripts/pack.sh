@@ -179,6 +179,9 @@ cp "$KCAND/ufs-source-audit.txt" "$OUT_DIR/candidate-ufs-audit.txt"
 cp "$KCTRL/ufs-source-audit.txt" "$OUT_DIR/control-ufs-audit.txt"
 cp "$KCAND/applied-patches.txt" "$OUT_DIR/applied-patches.txt"
 cp "$KCAND/patch-equivalence-audit.txt" "$OUT_DIR/patch-equivalence-audit.txt"
+if [[ -f "$KCAND/config" ]]; then
+  cp "$KCAND/config" "$OUT_DIR/kernel-candidate.config"
+fi
 
 python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" "$TRIAL_UUID" "$TRIAL_RAW_BYTES" <<'PYEOF'
 import json, sys
@@ -222,6 +225,6 @@ PYEOF
     trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst \
     trial-usb/trial-initramfs-manifest.json \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
-    manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json > SHA256SUMS
+    manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json kernel-candidate.config > SHA256SUMS
 )
 echo "[pack] Candidate bundle + paired USB trial images assembled successfully."

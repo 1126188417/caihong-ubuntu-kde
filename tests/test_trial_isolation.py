@@ -20,6 +20,7 @@ R4 coverage:
 """
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -579,6 +580,108 @@ class TestTrialUSBIsolation(unittest.TestCase):
             tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
         self.assertEqual(ctx.exception.code, "MISSING_SBIN_INIT")
 
+
+
+    def test_r6_init_early_module_loading_branches_via_shims(self):
+        """R6 Priority 1: /init Step 2b MUST fail closed on missing modprobe, missing modules.dep, or modprobe error (no TEST_MODE bypass)."""
+        krel = "6.19.0-caihong-candidate"
+        proc_root = self.root / "r6_proc"
+        proc_root.mkdir()
+        (proc_root / "cmdline").write_text(
+            f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={VALID_UUID} systemd.gpt_auto=0 rd.fstab=0\n",
+            encoding="utf-8",
+        )
+        shim = self.root / "r6_mod_shim"
+        shim.mkdir()
+        log_f = self.root / "r6_mod_log.txt"
+        for name in ("mount", "umount", "blkid", "switch_root", "sleep"):
+            f = shim / name
+            f.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            f.chmod(0o755)
+
+        no_mp_bin = self.root / "r6_no_modprobe_bin"
+        no_mp_bin.mkdir()
+        for util in ("sh", "uname", "tr", "grep", "sed", "awk", "cat", "head", "mkdir", "rm", "cp", "ls", "printf", "python3"):
+            real = shutil.which(util)
+            if real:
+                os.symlink(real, no_mp_bin / util)
+
+        mod_list = self.root / "r6_mods.list"
+        mod_base = self.root / "r6_lib_modules"
+        mod_base.mkdir()
+        sys_root = self.root / "r6_sys"
+        (sys_root / "block").mkdir(parents=True)
+        dev_root = self.root / "r6_dev"
+        dev_root.mkdir()
+        newroot = self.root / "r6_newroot"
+        newroot.mkdir()
+        err_log = self.root / "r6_err.log"
+
+        def _run_init(path_str: str):
+            env = {
+                "PATH": path_str,
+                "TRIAL_PATH": path_str,
+                "TRIAL_TEST_MODE": "1",
+                "TRIAL_PROC_ROOT": str(proc_root),
+                "TRIAL_SYSFS_ROOT": str(sys_root),
+                "TRIAL_DEV_ROOT": str(dev_root),
+                "TRIAL_NEWROOT": str(newroot),
+                "TRIAL_GUARD_BIN": str(REPO_ROOT / "scripts/trial_usb_guard.py"),
+                "TRIAL_MODULES_LIST": str(mod_list),
+                "TRIAL_MODULES_ROOT": str(mod_base),
+                "TRIAL_KREL": krel,
+                "TRIAL_MAX_WAIT": "1",
+                "TRIAL_SLEEP_SECS": "0",
+                "TRIAL_ERR_LOG": str(err_log),
+            }
+            return subprocess.run(
+                ["/bin/sh", str(REPO_ROOT / "trial-usb/initramfs-trial-usb-init.sh")],
+                env=env, capture_output=True, text=True, check=False, timeout=10,
+            )
+
+        # Branch A: Empty modules list -> skips Step 2b cleanly and proceeds to USB_NOT_FOUND
+        mod_list.write_text("# comment only\n\n", encoding="utf-8")
+        pa = _run_init(f"{shim}:{no_mp_bin}")
+        self.assertNotEqual(pa.returncode, 0)
+        self.assertIn("FAIL-CLOSED [USB_NOT_FOUND]", pa.stderr)
+
+        # Branch B: Listed module + missing modprobe -> FAIL-CLOSED [MODPROBE_MISSING]
+        mod_list.write_text("phy-qcom-qmp-usb\n", encoding="utf-8")
+        pb = _run_init(f"{shim}:{no_mp_bin}")
+        self.assertNotEqual(pb.returncode, 0)
+        self.assertIn("FAIL-CLOSED [MODPROBE_MISSING]", pb.stderr)
+
+        # Branch C: modprobe shim present + missing modules.dep -> FAIL-CLOSED [MODULES_DEP_MISSING]
+        mp_shim = shim / "modprobe"
+        mp_shim.write_text(
+            f"#!/bin/sh\necho \"MODPROBE $*\" >> {str(log_f)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        mp_shim.chmod(0o755)
+        pc = _run_init(f"{shim}:{no_mp_bin}")
+        self.assertNotEqual(pc.returncode, 0)
+        self.assertIn("FAIL-CLOSED [MODULES_DEP_MISSING]", pc.stderr)
+
+        # Branch D: modules.dep present + modprobe returns non-zero -> FAIL-CLOSED [MODULE_LOAD_FAILED]
+        (mod_base / krel).mkdir(parents=True, exist_ok=True)
+        (mod_base / krel / "modules.dep").write_text("kernel/drivers/phy/phy-qcom-qmp-usb.ko:\n", encoding="utf-8")
+        mp_shim.write_text(
+            f"#!/bin/sh\necho \"MODPROBE_FAIL $*\" >> {str(log_f)!r}\nexit 1\n",
+            encoding="utf-8",
+        )
+        pd = _run_init(f"{shim}:{no_mp_bin}")
+        self.assertNotEqual(pd.returncode, 0)
+        self.assertIn("FAIL-CLOSED [MODULE_LOAD_FAILED]", pd.stderr)
+
+        # Branch E: modules.dep present + modprobe succeeds -> invokes modprobe phy-qcom-qmp-usb and proceeds to Step 3
+        log_f.write_text("", encoding="utf-8")
+        mp_shim.write_text(
+            f"#!/bin/sh\necho \"MODPROBE_OK $*\" >> {str(log_f)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        pe = _run_init(f"{shim}:{no_mp_bin}")
+        self.assertIn("MODPROBE_OK phy-qcom-qmp-usb", log_f.read_text(encoding="utf-8"))
+        self.assertIn("FAIL-CLOSED [USB_NOT_FOUND]", pe.stderr)
 
 if __name__ == "__main__":
     unittest.main()

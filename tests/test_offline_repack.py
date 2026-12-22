@@ -20,7 +20,7 @@ PIN = "d2bb0af5ba6d3198a3e99529c97eda1be0b5a093"
 KREL = "6.18.0-caihong-candidate"
 
 
-def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: bool) -> Path:
+def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: bool, use_real_zstd: bool) -> Path:
     """Create a self-contained candidate bundle outside the repo tree."""
     (bundle_dir / "INSTALL-ONLY-DO-NOT-BOOT").mkdir(parents=True)
     (bundle_dir / "tools/mkbootimg").mkdir(parents=True)
@@ -85,9 +85,12 @@ def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: 
     if use_real_sparse:
         sp = tmp_work / "orig.sparse"
         subprocess.run(["img2simg", str(raw_ext4), str(sp), "4096"], check=True)
-        subprocess.run(["zstd", "-q", "-1", str(sp), "-o", str(sparse_zst)], check=True)
     else:
-        shutil.copy2(raw_ext4, sparse_zst)
+        sp = raw_ext4
+    if use_real_zstd:
+        subprocess.run(["zstd", "-q", "-1", "-f", str(sp), "-o", str(sparse_zst)], check=True)
+    else:
+        shutil.copy2(sp, sparse_zst)
 
     (bundle_dir / "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img").write_bytes(b"ANDROID!" + b"\x00" * 4088)
     (bundle_dir / "sources.lock").write_text(
@@ -138,16 +141,19 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        self.use_real_sparse = bool(shutil.which("zstd") and shutil.which("img2simg") and shutil.which("simg2img"))
+        self.use_real_zstd = bool(shutil.which("zstd"))
+        self.use_real_sparse = bool(shutil.which("img2simg") and shutil.which("simg2img"))
         self.shim_dir = self.root / "shim_bin"
         self.shim_dir.mkdir()
-        if not self.use_real_sparse:
+        if not self.use_real_zstd:
             (self.shim_dir / "zstd").write_text(
                 "#!/usr/bin/env python3\nimport shutil, sys\n"
                 "if '-t' in sys.argv: sys.exit(0)\n"
                 "i = sys.argv.index('-o'); shutil.copy2(sys.argv[i-1], sys.argv[i+1])\n",
                 encoding="utf-8",
             )
+            (self.shim_dir / "zstd").chmod(0o755)
+        if not self.use_real_sparse:
             (self.shim_dir / "simg2img").write_text(
                 "#!/usr/bin/env python3\nimport shutil, sys\nshutil.copy2(sys.argv[1], sys.argv[2])\n",
                 encoding="utf-8",
@@ -156,10 +162,12 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
                 "#!/usr/bin/env python3\nimport shutil, sys\nshutil.copy2(sys.argv[1], sys.argv[2])\n",
                 encoding="utf-8",
             )
-            for s in (self.shim_dir / "zstd", self.shim_dir / "simg2img", self.shim_dir / "img2simg"):
+            for s in (self.shim_dir / "simg2img", self.shim_dir / "img2simg"):
                 s.chmod(0o755)
 
-        self.bundle = _build_standalone_bundle(self.root / "standalone_bundle", self.root / "work", self.use_real_sparse)
+        self.bundle = _build_standalone_bundle(
+            self.root / "standalone_bundle", self.root / "work", self.use_real_sparse, self.use_real_zstd
+        )
         self.fw_src = self.root / "user_fw"
         self.trusted_hashes = {}
         for item in self.manifest["items"]:
@@ -177,7 +185,7 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
 
     def _env_with_tools(self) -> dict:
         env = os.environ.copy()
-        if not self.use_real_sparse:
+        if not (self.use_real_sparse and self.use_real_zstd):
             env["PATH"] = f"{self.shim_dir}:{env.get('PATH', '')}"
         return env
 
@@ -350,6 +358,279 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         # Empty metadata snapshot MUST NOT pass
         cmp_empty = ft.compare_ext4_metadata({}, {})
         self.assertFalse(cmp_empty["passed"])
+
+
+
+    def _attach_paired_trial_artifacts(self, bundle_dir: Path, trial_uuid: str = "22222222-3333-4444-8555-666666666666") -> Path:
+        """Attach a complete paired trial-usb/ directory + kernel-candidate.config to a standalone bundle."""
+        tdir = bundle_dir / "trial-usb"
+        tdir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "scripts/verify_trial_candidate.py", bundle_dir / "verify_trial_candidate.py")
+        shutil.copy2(REPO_ROOT / "scripts/trial_usb_guard.py", bundle_dir / "trial_usb_guard.py")
+        (bundle_dir / "kernel-candidate.config").write_text(
+            "CONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_ZSTD=y\nCONFIG_USB=y\nCONFIG_USB_OTG=y\n"
+            "CONFIG_USB_DWC3=y\nCONFIG_USB_DWC3_QCOM=y\nCONFIG_USB_DWC3_DUAL_ROLE=y\n"
+            "CONFIG_USB_XHCI_HCD=y\nCONFIG_USB_XHCI_PLATFORM=y\nCONFIG_PHY_QCOM_QMP=y\n"
+            "CONFIG_PHY_QCOM_QMP_COMBO=y\nCONFIG_PHY_SNPS_EUSB2=y\nCONFIG_PHY_QCOM_EUSB2_REPEATER=y\n"
+            "CONFIG_SPMI=y\nCONFIG_SPMI_MSM_PMIC_ARB=y\nCONFIG_MFD_SPMI_PMIC=y\n"
+            "CONFIG_REGULATOR_QCOM_SPMI=y\nCONFIG_REGULATOR_QCOM_RPMH=y\n"
+            "CONFIG_SCSI=y\nCONFIG_BLK_DEV_SD=y\nCONFIG_USB_STORAGE=y\nCONFIG_EXT4_FS=y\n"
+            "CONFIG_TYPEC=y\nCONFIG_TYPEC_UCSI=y\nCONFIG_UCSI_PMIC_GLINK=y\n"
+            "CONFIG_QCOM_PMIC_GLINK=y\nCONFIG_RPMSG_QCOM_GLINK_SMEM=y\nCONFIG_QCOM_Q6V5_PAS=m\n",
+            encoding="utf-8",
+        )
+
+        # Build minimal valid unpacked initramfs -> cpio.zst
+        ir = self.root / f"trial_ir_{bundle_dir.name}"
+        for d in ("proc", "sys", "dev", "newroot", "run", "tmp", "bin", "sbin", "usr/bin", "usr/local/sbin", "etc"):
+            (ir / d).mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "trial-usb/initramfs-trial-usb-init.sh", ir / "init")
+        (ir / "init").chmod(0o755)
+        shutil.copy2(REPO_ROOT / "scripts/trial_usb_guard.py", ir / "usr/local/sbin/trial_usb_guard.py")
+        (ir / "usr/local/sbin/trial_usb_guard.py").chmod(0o755)
+        for b in ("bin/sh", "bin/mount", "bin/umount", "sbin/blkid", "sbin/switch_root", "usr/bin/python3"):
+            (ir / b).write_text("#!/bin/sh\n", encoding="utf-8")
+            (ir / b).chmod(0o755)
+        (ir / "etc/trial-initramfs-modules.list").write_text("", encoding="utf-8")
+
+        cpio_raw = self.root / f"trial_{bundle_dir.name}.cpio"
+        rel_list = subprocess.check_output(["find", ".", "-mindepth", "1"], cwd=str(ir), text=True)
+        with cpio_raw.open("wb") as fh:
+            subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"], input=rel_list.encode(), stdout=fh, cwd=str(ir), check=True)
+        cpio_zst = tdir / "initramfs-trial-usb.cpio.zst"
+        subprocess.run(["zstd", "-q", "-1", "-f", str(cpio_raw), "-o", str(cpio_zst)], env=self._env_with_tools(), check=True)
+
+        # Build trial ext4 image with matching UUID and all isolation policy files
+        trfs = self.root / f"trial_rfs_{bundle_dir.name}"
+        for d in ("sbin", "etc/systemd/system/multi-user.target.wants", "etc/systemd/system-generators", "etc/udev/rules.d", "etc/xdg",
+                  "usr/local/sbin", "etc/sddm.conf.d", "usr/share/wayland-sessions", "lib/modules/" + KREL + "/kernel/drivers"):
+            (trfs / d).mkdir(parents=True, exist_ok=True)
+        (trfs / "sbin/init").write_text("#!/bin/sh\n", encoding="utf-8")
+        (trfs / "sbin/init").chmod(0o755)
+        os.symlink("/lib/systemd/system/graphical.target", trfs / "etc/systemd/system/default.target")
+        (trfs / "etc/systemd/system/caihong-firstboot.service").write_text("[Unit]\n", encoding="utf-8")
+        (trfs / "usr/local/sbin/caihong-firstboot-setup.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+        (trfs / "usr/local/sbin/caihong-firstboot-setup.sh").chmod(0o755)
+        (trfs / "etc/sddm.conf.d/10-caihong-wayland.conf").write_text("[General]\nDisplayServer=wayland\n", encoding="utf-8")
+        (trfs / "usr/share/wayland-sessions/plasma.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+        (trfs / "etc/fstab").write_text(
+            f"UUID={trial_uuid} / ext4 errors=remount-ro,noatime 0 1\n", encoding="utf-8"
+        )
+        (trfs / ".caihong-ubuntu-trial-root").write_text(
+            f"TRIAL_UUID={trial_uuid}\nISOLATED_FROM_INTERNAL_UFS=1\n", encoding="utf-8"
+        )
+        shutil.copy2(REPO_ROOT / "trial-usb/policy/etc/udev/rules.d/99-caihong-trial-hide-ufs.rules", trfs / "etc/udev/rules.d/99-caihong-trial-hide-ufs.rules")
+        shutil.copy2(REPO_ROOT / "trial-usb/policy/etc/xdg/kded_device_automounterrc", trfs / "etc/xdg/kded_device_automounterrc")
+        os.symlink("/dev/null", trfs / "etc/systemd/system/udisks2.service")
+        os.symlink("/dev/null", trfs / "etc/systemd/system-generators/systemd-gpt-auto-generator")
+        (trfs / "lib/modules" / KREL / "kernel/drivers/mod1.ko").write_bytes(b"\x7fELF\x00vermagic=" + KREL.encode() + b" SMP\x00")
+        (trfs / "lib/modules" / KREL / "modules.dep").write_text("kernel/drivers/mod1.ko:\n", encoding="utf-8")
+
+        mke2fs = vb.find_bin("mke2fs")
+        t_raw = self.root / f"trial_{bundle_dir.name}.ext4"
+        t_raw.write_bytes(b"\x00" * (16 * 1024 * 1024))
+        subprocess.run([mke2fs, "-q", "-t", "ext4", "-b", "4096", "-U", trial_uuid, "-L", "caihong-trial", "-d", str(trfs), str(t_raw)], check=True)
+        t_zst = tdir / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+        subprocess.run(["zstd", "-q", "-1", "-f", str(t_raw), "-o", str(t_zst)], env=self._env_with_tools(), check=True)
+
+        # Trial boot image (distinct bytes from install boot) + stub mkbootimg/unpack_bootimg that handles both install and trial
+        (tdir / "boot-trial-usb-v2.img").write_bytes(b"ANDROID!TRIAL" + b"\x00" * 4083)
+        (tdir / "trial-initramfs-manifest.json").write_text(
+            json.dumps({
+                "trial_uuid": trial_uuid,
+                "kernel_release": KREL,
+                "initramfs_sha256": ft.sha256_file(cpio_zst),
+                "trial_rootfs_bytes": t_zst.stat().st_size,
+                "trial_rootfs_sha256": ft.sha256_file(t_zst),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        # Update stub mkbootimg.py & unpack_bootimg.py so they handle both install boot and trial boot (including repack)
+        (bundle_dir / "tools/mkbootimg/mkbootimg.py").write_text(
+            "#!/usr/bin/env python3\nimport argparse, pathlib, shutil\n"
+            "ap = argparse.ArgumentParser()\n"
+            "for a in ('--header_version','--kernel','--ramdisk','--dtb','--cmdline','--pagesize','--base','--kernel_offset','--ramdisk_offset','--tags_offset','--dtb_offset','--output'):\n"
+            "    ap.add_argument(a)\n"
+            "args = ap.parse_args()\n"
+            "out = pathlib.Path(args.output)\n"
+            "out.write_bytes(b'ANDROID!REPACKED' + pathlib.Path(args.ramdisk).read_bytes())\n",
+            encoding="utf-8",
+        )
+        (bundle_dir / "tools/mkbootimg/unpack_bootimg.py").write_text(
+            f"#!/usr/bin/env python3\nimport argparse, pathlib, shutil\n"
+            f"ap = argparse.ArgumentParser(); ap.add_argument('--boot_img'); ap.add_argument('--out')\n"
+            f"a = ap.parse_args(); out = pathlib.Path(a.out); bi = pathlib.Path(a.boot_img)\n"
+            f"k = bytearray(128); k[0x38:0x3C] = b'ARM\\x64'; (out/'kernel').write_bytes(bytes(k))\n"
+            f"(out/'dtb').write_bytes(bytes.fromhex('d00dfeed0000006f0000003800000064000000280000001100000010000000000000000b0000002c0000000000000000000000000000000000000001000000000000000300000010000000006f6e65706c75732c636169686f6e67000000000200000009636f6d70617469626c6500'))\n"
+            f"if 'trial' in bi.name:\n"
+            f"    raw = bi.read_bytes()\n"
+            f"    if raw.startswith(b'ANDROID!REPACKED'):\n"
+            f"        (out/'ramdisk').write_bytes(raw[len(b'ANDROID!REPACKED'):])\n"
+            f"    else:\n"
+            f"        shutil.copy2(bi.parent / 'initramfs-trial-usb.cpio.zst', out/'ramdisk')\n"
+            f"    print('boot image header version: 2')\n"
+            f"    print('page size: 4096')\n"
+            f"    print('ramdisk size:', (out/'ramdisk').stat().st_size)\n"
+            f"    print('command line args: console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={trial_uuid} systemd.gpt_auto=0 rd.fstab=0')\n"
+            f"else:\n"
+            f"    print('boot image header version: 2')\n"
+            f"    print('page size: 4096')\n"
+            f"    print('ramdisk size: 0')\n"
+            f"    print('command line args: console=tty0 rw root=PARTLABEL=userdata rootfstype=ext4 rootwait')\n",
+            encoding="utf-8",
+        )
+
+        # Update manifest.json & SHA256SUMS
+        man = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+        man["trial_uuid"] = trial_uuid
+        man["trial_rootfs_raw_bytes"] = t_raw.stat().st_size
+        (bundle_dir / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+        hashed = [
+            "INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img",
+            "ubuntu-caihong-arm64.ext4.sparse.img.zst",
+            "manifest.json",
+            "sources.lock",
+            "packages.tsv",
+            "firmware-status.json",
+            "dtb-firmware-audit.json",
+            "kernel-candidate.config",
+            "trial-usb/boot-trial-usb-v2.img",
+            "trial-usb/initramfs-trial-usb.cpio.zst",
+            "trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst",
+            "trial-usb/trial-initramfs-manifest.json",
+        ]
+        (bundle_dir / "SHA256SUMS").write_text(
+            "\n".join(f"{ft.sha256_file(bundle_dir / r)}  {r}" for r in hashed) + "\n",
+            encoding="utf-8",
+        )
+        return tdir
+
+    def test_7_r6_dual_root_repack_valid_and_early_adsp_hook(self):
+        """R6 Priority 3 Case 1: Valid strict dual-root repack + trial metadata round-trip + headroom + synthetic early-ADSP hook."""
+        dual_bundle = self.root / "dual_bundle_ok"
+        shutil.copytree(self.bundle, dual_bundle)
+        self._attach_paired_trial_artifacts(dual_bundle)
+
+        out_bundle = self.root / "dual_repacked_ok"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(dual_bundle / "firmware_tool.py"),
+                "--repack-bundle",
+                "--strict",
+                "--inject-early-adsp-fw",
+                "--bundle", str(dual_bundle),
+                "--source", str(self.fw_src),
+                "--out", str(out_bundle),
+                "--hashes", str(self.hashes_file),
+            ],
+            cwd=str(self.root),
+            env=self._env_with_tools(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        rep = json.loads((out_bundle / "repack-verify-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["repack_status"], "PASSED")
+        self.assertTrue(rep["trial_rootfs_sync"]["synchronized"])
+        self.assertTrue(rep["trial_rootfs_sync"]["metadata_roundtrip"]["passed"])
+        self.assertTrue(rep["trial_rootfs_sync"]["early_adsp_firmware"]["staged"])
+        self.assertIn(rep["post_trial_verify_scope"], ("STRICT_DELIVERY_PASSED", "LIMITED_LOCAL_INCOMPLETE"))
+        new_man = json.loads((out_bundle / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_man["trial_rootfs_raw_bytes"], rep["trial_rootfs_sync"]["trial_rootfs_raw_bytes"])
+        t_man = json.loads((out_bundle / "trial-usb/trial-initramfs-manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(t_man["early_adsp_firmware_staged"])
+        self.assertTrue(t_man["firmware_strict_ready"])
+        self.assertFalse(t_man["dev_incomplete"])
+
+    def test_8_r6_dual_root_repack_rejects_missing_required_firmware(self):
+        """R6 Priority 3 Case 2: Strict dual-root repack rejects missing required firmware with exit 2."""
+        dual_bundle = self.root / "dual_bundle_miss_fw"
+        shutil.copytree(self.bundle, dual_bundle)
+        self._attach_paired_trial_artifacts(dual_bundle)
+
+        partial_fw = self.root / "partial_fw"
+        shutil.copytree(self.fw_src, partial_fw)
+        (partial_fw / "qcom/sm8650/Oneplus/caihong/adsp.mbn").unlink()
+
+        out_bundle = self.root / "dual_repacked_miss_fw"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(dual_bundle / "firmware_tool.py"),
+                "--repack-bundle",
+                "--strict",
+                "--bundle", str(dual_bundle),
+                "--source", str(partial_fw),
+                "--out", str(out_bundle),
+                "--hashes", str(self.hashes_file),
+            ],
+            cwd=str(self.root),
+            env=self._env_with_tools(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, f"Expected rc=2, got {proc.returncode}\nSTDERR:{proc.stderr}")
+        self.assertIn("Strict firmware acceptance failed", proc.stderr)
+
+    def test_9_r6_dual_root_repack_rejects_mismatched_trial_rootfs_uuid(self):
+        """R6 Priority 3 Case 3: Dual-root repack rejects mismatched trial ext4 superblock UUID vs manifest."""
+        dual_bundle = self.root / "dual_bundle_bad_uuid"
+        shutil.copytree(self.bundle, dual_bundle)
+        self._attach_paired_trial_artifacts(dual_bundle, trial_uuid="22222222-3333-4444-8555-666666666666")
+        # Tamper manifest trial_uuid (and re-hash SHA256SUMS so pre-repack verify_trial_candidate catches it!)
+        tman_p = dual_bundle / "trial-usb/trial-initramfs-manifest.json"
+        tman = json.loads(tman_p.read_text(encoding="utf-8"))
+        tman["trial_uuid"] = "99999999-8888-4777-8666-555555555555"
+        tman_p.write_text(json.dumps(tman, indent=2) + "\n", encoding="utf-8")
+        sums_lines = []
+        for ln in (dual_bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            rel = ln.split(None, 1)[1].strip()
+            sums_lines.append(f"{ft.sha256_file(dual_bundle / rel)}  {rel}")
+        (dual_bundle / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+        out_bundle = self.root / "dual_repacked_bad_uuid"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(dual_bundle / "firmware_tool.py"),
+                "--repack-bundle",
+                "--strict",
+                "--bundle", str(dual_bundle),
+                "--source", str(self.fw_src),
+                "--out", str(out_bundle),
+                "--hashes", str(self.hashes_file),
+            ],
+            cwd=str(self.root),
+            env=self._env_with_tools(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("TRIAL_UUID_MISMATCH_MANIFEST", proc.stderr)
+
+    def test_10_r6_dual_root_repack_rejects_corrupted_trial_metadata(self):
+        """R6 Priority 3 Case 4: Trial ext4 metadata comparison rejects lost mode/symlink/marker/xattr."""
+        before = {
+            "/sbin/init": {"inode": 10, "type": "regular", "mode": "0755", "uid": 0, "gid": 0, "links": 1, "symlink_target": None, "xattrs": {}},
+            "/etc/fstab": {"inode": 12, "type": "regular", "mode": "0644", "uid": 0, "gid": 0, "links": 1, "symlink_target": None, "xattrs": {}},
+            "/etc/caihong-trial-usb.marker": {"inode": 13, "type": "regular", "mode": "0644", "uid": 0, "gid": 0, "links": 1, "symlink_target": None, "xattrs": {}},
+            "/etc/systemd/system/default.target": {"inode": 14, "type": "symlink", "mode": "0777", "uid": 0, "gid": 0, "links": 1, "symlink_target": "/lib/systemd/system/graphical.target", "xattrs": {}},
+        }
+        after_bad = json.loads(json.dumps(before))
+        after_bad["/etc/caihong-trial-usb.marker"]["mode"] = "0600"
+        after_bad["/etc/systemd/system/default.target"]["symlink_target"] = "/lib/systemd/system/rescue.target"
+        res = ft.compare_ext4_metadata(before, after_bad)
+        self.assertFalse(res["passed"])
+        fields = {d["field"] for d in res["diffs"]}
+        self.assertIn("mode", fields)
+        self.assertIn("symlink_target", fields)
 
 
 if __name__ == "__main__":

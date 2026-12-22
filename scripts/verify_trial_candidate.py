@@ -1,32 +1,25 @@
 #!/usr/bin/env python3
 """Independent offline verifier for the paired standalone USB trial boot + rootfs candidates.
 
-R5 comprehensive verification:
-1. Unpacks `trial-usb/boot-trial-usb-v2.img` via pinned `unpack_bootimg.py`:
-   - header_version == 2, non-zero ramdisk_size, ARM64 kernel magic, DTB `oneplus,caihong`
-   - cmdline contains `caihong.trial_usb=1`, `systemd.gpt_auto=0`, `rd.fstab=0`, `ro`,
-     and a UNIQUE valid RFC-4122 `caihong.trial_uuid=<UUID>`
-   - cmdline contains ZERO `userdata` / `PARTLABEL=userdata` references
-   - SHA256 strictly differs from `INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img`
-   - Embedded `ramdisk` SHA256 matches standalone `trial-usb/initramfs-trial-usb.cpio.zst` byte-for-byte
-2. Unpacks embedded `ramdisk` (zstd + cpio newc) and verifies:
-   - `/init` invariants (`0755`, `#!/bin/sh`, `ro,noload` before `audit-rootfs` before `rw`, no rescue shell)
-   - `/usr/local/sbin/trial_usb_guard.py`, runtime dirs, required executable binaries + ELF deps
-3. Read-only inspection of final `trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst`:
-   - zstd decompress + read-only `e2fsck -fn`
-   - superblock UUID via `dumpe2fs -h`
-   - extracts real policy files via `debugfs` (`/.caihong-ubuntu-trial-root`, `/etc/fstab`,
-     `/etc/xdg/kded_device_automounterrc`, `/etc/udev/rules.d/99-caihong-trial-hide-ufs.rules`,
-     `/etc/systemd/system-generators/systemd-gpt-auto-generator`, `/sbin/init`, `/lib/modules/<KREL>`)
-   - cross-checks ALL 5 UUIDs (boot cmdline, manifest, ext4 superblock, marker, fstab)
-4. Executes unpacked `/init` in a simulation sandbox using the EXACT unpacked cmdline and
-   extracted real policy files (positive flow + R4-cmdline negative check), recording call order
-   and internal UFS probe/mount/write counts (all 0). Clearly marked simulation-only.
-5. Executes ARM64 userland inside isolated `chroot + qemu-aarch64-static` (when available) to
-   prove `/bin/sh`, `/usr/bin/awk`, `busybox switch_root`, `/usr/bin/python3` stdlib/dynamic libs,
-   and `trial_usb_guard.py audit-rootfs` run without host library fallback.
-6. Audits kernel `.config` for USB host, PHY, SCSI, ext4, and initramfs zstd decompression,
-   verifying modular (`=m`) dependency closure in the unpacked initramfs and listing any blockers.
+R6 hardening:
+- Distinguishes `--strict-delivery` (default in CI; requires kernel .config, manifest,
+  standalone initramfs cpio, paired trial ext4, and ARM64 QEMU execution) from
+  `--limited-local` (explicitly marked `LIMITED_LOCAL_INCOMPLETE`).
+- Board-accurate SM8650 (`sm8650-oneplus-caihong.dts`) USB-C dependency audit driven by
+  the unpacked final DTB + final kernel `.config` + unpacked initramfs `modules.dep` and
+  `.ko*` vermagic checks:
+  * Checks `CONFIG_PHY_QCOM_QMP_COMBO`, `CONFIG_PHY_SNPS_EUSB2`, `CONFIG_PHY_QCOM_EUSB2_REPEATER`
+    (not unrelated `CONFIG_PHY_QCOM_QMP_USB`).
+  * Verifies every module in `/etc/trial-initramfs-modules.list` actually exists in
+    `/lib/modules/<KREL>/`, has its full transitive `modules.dep` closure present, and
+    matches `vermagic == <KREL>`.
+  * Emits full `enabled_node -> compatible -> driver -> config -> builtin/module -> first_available_stage`
+    table and explicit `usb_c_bootstrap_analysis` (ADSP/PMIC_GLINK/UCSI/adsp.mbn cycle risk).
+- Fail-closed gate: ANY `kernel_driver_blockers` sets `trial_candidate_verified=False`,
+  writes the failure report if `--report-out` is set, and raises `TrialCandidateError`
+  (non-zero CLI exit, preventing CI from publishing PASSED).
+- Supports `--run-trial-negatives` to run semantic negative tests on disposable copies of
+  the REAL bundle and record every case's exit code, error code, reason, and release-blocking status.
 """
 from __future__ import annotations
 
@@ -50,6 +43,74 @@ import trial_usb_guard as tug  # noqa: E402
 import verify_bundle as vb  # noqa: E402
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+# SM8650 OnePlus Pad Pro (caihong) USB-C dependency specification grounded in Osilvfe/linux@bbe2bb2e
+CAIHONG_USB_DEPENDENCY_SPEC = [
+    {
+        "component": "Early initramfs & zstd",
+        "dtb_compatibles": [],
+        "driver_file": "init/initramfs.c, lib/decompress_unzstd.c",
+        "configs": ["CONFIG_BLK_DEV_INITRD", "CONFIG_RD_ZSTD"],
+        "required_for_usb_mount": True,
+        "notes": "Kernel decompression of initramfs-trial-usb.cpio.zst",
+    },
+    {
+        "component": "USB Controller (DWC3 OTG + xHCI)",
+        "dtb_compatibles": ["qcom,sm8650-dwc3", "qcom,snps-dwc3", "snps,dwc3"],
+        "driver_file": "drivers/usb/dwc3/dwc3-qcom.c, drivers/usb/dwc3/core.c, drivers/usb/host/xhci-plat.c",
+        "configs": ["CONFIG_USB", "CONFIG_USB_DWC3", "CONFIG_USB_DWC3_QCOM", "CONFIG_USB_XHCI_HCD", "CONFIG_USB_XHCI_PLATFORM"],
+        "required_for_usb_mount": True,
+        "notes": "usb_1 enabled with dr_mode=otg and usb-role-switch",
+    },
+    {
+        "component": "USB3 + DP Combo PHY",
+        "dtb_compatibles": ["qcom,sm8650-qmp-usb3-dp-phy"],
+        "driver_file": "drivers/phy/qualcomm/phy-qcom-qmp-combo.c",
+        "configs": ["CONFIG_PHY_QCOM_QMP_COMBO"],
+        "required_for_usb_mount": True,
+        "notes": "Board-matched USB3+DP combo PHY (distinct from CONFIG_PHY_QCOM_QMP_USB)",
+    },
+    {
+        "component": "USB2 eUSB2 PHY + PM8550B Repeater",
+        "dtb_compatibles": ["qcom,sm8550-snps-eusb2-phy", "qcom,pm8550b-eusb2-repeater"],
+        "driver_file": "drivers/phy/phy-snps-eusb2.c, drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c",
+        "configs": ["CONFIG_PHY_SNPS_EUSB2", "CONFIG_PHY_QCOM_EUSB2_REPEATER"],
+        "required_for_usb_mount": True,
+        "notes": "USB2 high-speed PHY + SPMI PM8550B eUSB2 repeater",
+    },
+    {
+        "component": "SPMI PMIC & RPMH Regulators",
+        "dtb_compatibles": ["qcom,spmi-pmic-arb", "qcom,pm8550b"],
+        "driver_file": "drivers/spmi/spmi-pmic-arb.c, drivers/regulator/qcom-rpmh-regulator.c",
+        "configs": ["CONFIG_SPMI", "CONFIG_SPMI_MSM_PMIC_ARB", "CONFIG_REGULATOR_QCOM_RPMH"],
+        "required_for_usb_mount": False,
+        "notes": "Power rails & SPMI bus for PM8550B eUSB2 repeater",
+    },
+    {
+        "component": "USB Mass Storage + SCSI Disk + ext4",
+        "dtb_compatibles": [],
+        "driver_file": "drivers/usb/storage/usb.c, drivers/scsi/sd.c, fs/ext4/super.c",
+        "configs": ["CONFIG_SCSI", "CONFIG_BLK_DEV_SD", "CONFIG_USB_STORAGE", "CONFIG_EXT4_FS"],
+        "required_for_usb_mount": True,
+        "notes": "USB block enumeration and ext4 trial rootfs mounting",
+    },
+    {
+        "component": "Type-C / UCSI / PMIC GLINK",
+        "dtb_compatibles": ["qcom,sm8650-pmic-glink", "qcom,pmic-glink"],
+        "driver_file": "drivers/soc/qcom/pmic_glink.c, drivers/usb/typec/ucsi/ucsi_glink.c",
+        "configs": ["CONFIG_TYPEC", "CONFIG_TYPEC_UCSI", "CONFIG_UCSI_PMIC_GLINK", "CONFIG_QCOM_PMIC_GLINK", "CONFIG_RPMSG_QCOM_GLINK_SMEM"],
+        "required_for_usb_mount": False,
+        "notes": "USB-C CC/role-switch/VBUS control via ADSP PMIC GLINK service",
+    },
+    {
+        "component": "ADSP Remoteproc (adsp.mbn + adsp_dtb.mbn)",
+        "dtb_compatibles": ["qcom,sm8650-adsp-pas"],
+        "driver_file": "drivers/remoteproc/qcom_q6v5_pas.c",
+        "configs": ["CONFIG_REMOTEPROC", "CONFIG_QCOM_Q6V5_PAS"],
+        "required_for_usb_mount": False,
+        "notes": "Requires proprietary adsp.mbn & adsp_dtb.mbn if Linux must boot/restart ADSP before USB host switch",
+    },
+]
 
 
 class TrialCandidateError(RuntimeError):
@@ -83,7 +144,6 @@ def _is_aarch64_elf(path: Path) -> bool:
         hdr = path.read_bytes()[:20]
     except OSError:
         return False
-    # ELF magic + little-endian + e_machine == 183 (EM_AARCH64)
     return len(hdr) >= 20 and hdr[:4] == b"\x7fELF" and hdr[18:20] == b"\xb7\x00"
 
 
@@ -215,17 +275,14 @@ def _debugfs_stat(raw_ext4: Path, ext4_path: str) -> Optional[Dict[str, str]]:
     m_link = re.search(r"Fast link dest:\s*\"([^\"]+)\"", out)
     if m_link:
         info["symlink_target"] = m_link.group(1)
-    else:
-        # Slow symlink: read via cat
-        if info.get("type") == "symlink":
-            cat_p = subprocess.run([debugfs, "-R", f"cat {ext4_path}", str(raw_ext4)], capture_output=True, text=True, check=False)
-            if cat_p.returncode == 0 and cat_p.stdout.strip():
-                info["symlink_target"] = cat_p.stdout.strip()
+    elif info.get("type") == "symlink":
+        cat_p = subprocess.run([debugfs, "-R", f"cat {ext4_path}", str(raw_ext4)], capture_output=True, text=True, check=False)
+        if cat_p.returncode == 0 and cat_p.stdout.strip():
+            info["symlink_target"] = cat_p.stdout.strip()
     return info
 
 
 def _resolve_ext4_symlink(raw_ext4: Path, ext4_path: str, max_hops: int = 16) -> Tuple[str, Dict[str, str]]:
-    """Resolve symlinks strictly inside an offline ext4 image via read-only debugfs stat."""
     parts = [p for p in ext4_path.lstrip("/").split("/") if p and p != "."]
     cur_parts: List[str] = []
     hops = 0
@@ -313,7 +370,6 @@ def verify_trial_rootfs_image(
                 f"Trial ext4 superblock UUID ({sb_uuid}) != boot cmdline UUID ({expected_uuid})",
             )
 
-        # Extract real policy files into extract_policy_dir for audit + simulation
         extract_policy_dir.mkdir(parents=True, exist_ok=True)
         marker_txt = _debugfs_cat(raw_ext4, f"/{tug.MARKER_FILENAME}")
         (extract_policy_dir / tug.MARKER_FILENAME).write_text(marker_txt, encoding="utf-8")
@@ -342,7 +398,6 @@ def verify_trial_rootfs_image(
             gen_dst.unlink()
         os.symlink("/dev/null", gen_dst)
 
-        # Verify /sbin/init resolves strictly inside trial ext4 to an executable regular file
         init_resolved, init_st = _resolve_ext4_symlink(raw_ext4, "/sbin/init")
         if init_st.get("type") != "regular":
             raise TrialCandidateError("TRIAL_EXT4_BAD_INIT", f"Resolved /sbin/init ({init_resolved}) is not a regular file: {init_st}")
@@ -350,13 +405,11 @@ def verify_trial_rootfs_image(
         if (init_mode_int & 0o111) == 0:
             raise TrialCandidateError("TRIAL_EXT4_INIT_NOT_EXEC", f"Resolved /sbin/init ({init_resolved}) is not executable (mode={init_st.get('mode')})")
 
-        # Populate mirror executable /sbin/init inside extract_policy_dir for simulation
         (extract_policy_dir / "sbin").mkdir(parents=True, exist_ok=True)
         sim_init = extract_policy_dir / "sbin/init"
         sim_init.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         sim_init.chmod(0o755)
 
-        # Verify /lib/modules/<KREL>/modules.dep when kernel release is known
         modules_dep_present = None
         if expected_krel:
             mod_resolved, mod_st = _resolve_ext4_symlink(raw_ext4, f"/lib/modules/{expected_krel}/modules.dep")
@@ -364,10 +417,8 @@ def verify_trial_rootfs_image(
                 raise TrialCandidateError("TRIAL_EXT4_MODULES_MISSING", f"/lib/modules/{expected_krel}/modules.dep not regular file")
             modules_dep_present = mod_resolved
 
-        # Run full production policy audit on extracted policy tree
         audit_res = tug.audit_trial_rootfs_policies(extract_policy_dir, expected_uuid)
         marker_uuid = audit_res["marker"].get("TRIAL_UUID", "")
-        fstab_uuid = expected_uuid  # verified by audit_trial_fstab
 
         return {
             "trial_rootfs_verified": True,
@@ -375,7 +426,7 @@ def verify_trial_rootfs_image(
             "e2fsck_passed": True,
             "superblock_uuid": sb_uuid,
             "marker_uuid": marker_uuid,
-            "fstab_uuid": fstab_uuid,
+            "fstab_uuid": expected_uuid,
             "marker_isolated_flag": audit_res["marker"].get("ISOLATED_FROM_INTERNAL_UFS"),
             "sbin_init_resolved_in_ext4": init_resolved,
             "sbin_init_mode": init_st.get("mode"),
@@ -405,7 +456,6 @@ def run_end_to_end_init_simulation(
             for d in (proc_dir, sys_dir / "class/block", dev_dir, bin_dir):
                 d.mkdir(parents=True, exist_ok=True)
 
-            # Attach internal UFS sda14 (Arch userdata) to prove ZERO touch
             ufs_blk = sys_dir / "class/block/sda14"
             ufs_blk.mkdir(parents=True, exist_ok=True)
             (ufs_blk / "dev").write_text("8:14\n", encoding="utf-8")
@@ -463,6 +513,13 @@ def run_end_to_end_init_simulation(
             )
             (bin_dir / "switch_root").chmod(0o755)
 
+            (bin_dir / "modprobe").write_text(
+                f"#!/usr/bin/env python3\nimport sys\n"
+                f"open({str(event_log)!r}, 'a').write('MODPROBE ' + ' '.join(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            (bin_dir / "modprobe").chmod(0o755)
+
             env = os.environ.copy()
             env.update({
                 "TRIAL_TEST_MODE": "1",
@@ -476,15 +533,24 @@ def run_end_to_end_init_simulation(
                 "TRIAL_MOUNT_CMD": str(bin_dir / "mount"),
                 "TRIAL_UMOUNT_CMD": str(bin_dir / "umount"),
                 "TRIAL_SWITCH_ROOT_CMD": str(bin_dir / "switch_root"),
+                "TRIAL_MODPROBE_CMD": str(bin_dir / "modprobe"),
+                "TRIAL_MODULES_LIST": str(unpacked_initramfs / "etc/trial-initramfs-modules.list"),
+                "TRIAL_MODULES_ROOT": str(unpacked_initramfs / "lib/modules"),
                 "TRIAL_MAX_WAIT": "2",
                 "TRIAL_SLEEP_SECS": "0",
                 "TRIAL_ERR_LOG": str(sim / "guard.err"),
             })
+            # Pass exact KREL from unpacked initramfs if lib/modules has a single release dir
+            mod_root = unpacked_initramfs / "lib/modules"
+            if mod_root.is_dir():
+                krels = [p.name for p in mod_root.iterdir() if p.is_dir()]
+                if len(krels) == 1:
+                    env["TRIAL_KREL"] = krels[0]
+
             proc = subprocess.run(["/bin/sh", str(init_script)], env=env, capture_output=True, text=True, check=False)
             events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
             return proc.returncode, proc.stdout, proc.stderr, events
 
-    # 1. Positive end-to-end run with exact unpacked cmdline + real extracted policy files
     rc, _, err, events = _run_case(cmdline, attach_usb=True)
     if rc != 0:
         raise TrialCandidateError("E2E_SIM_FAILED", f"Unpacked /init simulation failed (rc={rc}): {err}\nevents={events}")
@@ -505,7 +571,6 @@ def run_end_to_end_init_simulation(
     if not (ro_idxs[-1] < umount_idxs[-1] < blkid_idxs[-1] < rw_idxs[0] < sr_idxs[0]):
         raise TrialCandidateError("E2E_SIM_SEQUENCE_ORDER_INVALID", f"Invalid /init call order: {events}")
 
-    # 2. Negative regression check: exact R4 cmdline (missing caihong.trial_uuid) MUST fail with 0 calls
     r4_cmdline = "console=tty0 ro caihong.trial_usb=1 systemd.gpt_auto=0 rd.fstab=0"
     r4_rc, _, r4_err, r4_events = _run_case(r4_cmdline, attach_usb=True)
     if r4_rc == 0 or "MISSING_TRIAL_UUID" not in r4_err or len(r4_events) != 0:
@@ -581,7 +646,7 @@ def run_arm64_userland_qemu_checks(
             def _exec(cmd: List[str]) -> subprocess.CompletedProcess:
                 rel_bin = str(work_root / cmd[0].lstrip("/"))
                 return subprocess.run(
-                    [qemu_bin, "-L", str(work_root), rel_bin] + cmd[1:],
+                    [qemu_bin, "-L", str(work_root), "-E", "PYTHONDONTWRITEBYTECODE=1", rel_bin] + cmd[1:],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -591,7 +656,9 @@ def run_arm64_userland_qemu_checks(
         checks_spec = [
             ("bin_sh", ["/bin/sh", "-c", "echo SH_OK"], "SH_OK"),
             ("usr_bin_awk", ["/usr/bin/awk", "BEGIN { print \"AWK_OK\" }"], "AWK_OK"),
-            ("busybox_switch_root", ["/bin/busybox", "--list"], "switch_root") if (work_root / "bin/busybox").is_file() else ("sbin_switch_root", ["/sbin/switch_root", "--help"], "switch_root"),
+            ("busybox_switch_root", ["/bin/busybox", "--list"], "switch_root")
+            if (work_root / "bin/busybox").is_file()
+            else ("sbin_switch_root", ["/sbin/switch_root", "--help"], "switch_root"),
             (
                 "python3_stdlib",
                 [
@@ -649,41 +716,104 @@ def run_arm64_userland_qemu_checks(
     return results
 
 
+def _inspect_dtb_enabled_compatibles(dtb_path: Optional[Path]) -> Dict[str, object]:
+    """Inspect unpacked DTB for enabled USB/PHY/ADSP compatible nodes using dtc (with binary fallback)."""
+    if not dtb_path or not dtb_path.is_file():
+        return {"inspected": False, "method": "none", "enabled_compatibles": {}}
+    dtc_bin = shutil.which("dtc")
+    found: Dict[str, str] = {}
+    if dtc_bin:
+        proc = subprocess.run([dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_path)], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            # Parse simple node blocks for compatible & status
+            dts = proc.stdout
+            cur_node = "/"
+            stack: List[Tuple[str, List[str], str]] = []
+            for raw in dts.splitlines():
+                ln = raw.strip()
+                if ln.endswith("{"):
+                    node_name = ln[:-1].strip()
+                    stack.append((node_name, [], "okay"))
+                elif ln.startswith("compatible ="):
+                    if stack:
+                        comps = re.findall(r'"([^"]+)"', ln)
+                        stack[-1][1].extend(comps)
+                elif ln.startswith("status ="):
+                    if stack:
+                        m = re.search(r'"([^"]+)"', ln)
+                        if m:
+                            stack[-1] = (stack[-1][0], stack[-1][1], m.group(1))
+                elif ln.startswith("};"):
+                    if stack:
+                        n_name, comps, st = stack.pop()
+                        if st != "disabled":
+                            for c in comps:
+                                found.setdefault(c, n_name)
+            return {"inspected": True, "method": "dtc", "enabled_compatibles": found}
+
+    raw = dtb_path.read_bytes()
+    for spec in CAIHONG_USB_DEPENDENCY_SPEC:
+        for compat in spec["dtb_compatibles"]:
+            if compat.encode("ascii") + b"\x00" in raw:
+                found[compat] = "(binary_dtb_match)"
+    return {"inspected": True, "method": "dtb_string_fallback", "enabled_compatibles": found}
+
+
+def _extract_ko_vermagic(ko_path: Path) -> Optional[str]:
+    """Extract vermagic= string from an uncompressed or zstd/xz-compressed .ko file."""
+    raw = ko_path.read_bytes()
+    if ko_path.name.endswith(".zst") and shutil.which("zstd"):
+        raw = subprocess.check_output(["zstd", "-dc", str(ko_path)])
+    elif ko_path.name.endswith(".xz") and shutil.which("xz"):
+        raw = subprocess.check_output(["xz", "-dc", str(ko_path)])
+    m = re.search(rb"vermagic=([^\x00]+)", raw)
+    if not m:
+        return None
+    return m.group(1).decode("utf-8", errors="replace").strip()
+
+
 def audit_kernel_early_boot_config(
     kernel_ref_dir: Optional[Path],
     unpacked_initramfs: Path,
     krel: Optional[str],
+    dtb_path: Optional[Path] = None,
 ) -> Dict[str, object]:
-    """Audit kernel .config for USB host, PHY, SCSI, ext4, and initramfs zstd + verify modular closure."""
-    req_symbols = [
-        "CONFIG_BLK_DEV_INITRD",
-        "CONFIG_RD_ZSTD",
-        "CONFIG_USB",
-        "CONFIG_USB_DWC3",
-        "CONFIG_USB_DWC3_QCOM",
-        "CONFIG_USB_XHCI_HCD",
-        "CONFIG_USB_XHCI_PLATFORM",
-        "CONFIG_PHY_QCOM_QMP_USB",
-        "CONFIG_PHY_QCOM_SNPS_FEMTO_V2",
-        "CONFIG_SCSI",
-        "CONFIG_BLK_DEV_SD",
-        "CONFIG_USB_STORAGE",
-        "CONFIG_USB_UAS",
-        "CONFIG_EXT4_FS",
-    ]
+    """Audit final kernel .config, unpacked DTB USB-C nodes, and initramfs modular closure/vermagic."""
+    all_symbols: List[str] = []
+    for spec in CAIHONG_USB_DEPENDENCY_SPEC:
+        for sym in spec["configs"]:
+            if sym not in all_symbols:
+                all_symbols.append(sym)
+    for extra in ("CONFIG_USB_OTG", "CONFIG_USB_DWC3_DUAL_ROLE", "CONFIG_PHY_QCOM_QMP", "CONFIG_PHY_QCOM_QMP_USB", "CONFIG_USB_UAS", "CONFIG_TYPEC_MUX_WCD939X_USBSS", "CONFIG_QCOM_Q6V5_ADSP", "CONFIG_MFD_SPMI_PMIC", "CONFIG_REGULATOR_QCOM_SPMI"):
+        if extra not in all_symbols:
+            all_symbols.append(extra)
+
     kconfig_path: Optional[Path] = None
     if kernel_ref_dir:
-        for cand in (kernel_ref_dir / "config", kernel_ref_dir / "kernel.config", kernel_ref_dir / ".config"):
-            if cand.is_file():
-                kconfig_path = cand
-                break
+        if kernel_ref_dir.is_file():
+            kconfig_path = kernel_ref_dir
+        else:
+            for cand in (
+                kernel_ref_dir / "config",
+                kernel_ref_dir / "kernel-candidate.config",
+                kernel_ref_dir / "kernel.config",
+                kernel_ref_dir / ".config",
+            ):
+                if cand.is_file():
+                    kconfig_path = cand
+                    break
 
     if not kconfig_path:
-        return {"audited": False, "reason": "kernel config file not provided", "blockers": ["KERNEL_CONFIG_UNAVAILABLE"]}
+        return {
+            "audited": False,
+            "reason": "kernel config file not provided",
+            "blockers": [],
+            "kernel_driver_blockers": [],
+        }
 
     lines = kconfig_path.read_text(encoding="utf-8", errors="replace").splitlines()
     status: Dict[str, str] = {}
-    for sym in req_symbols:
+    for sym in all_symbols:
         val = "unset"
         for ln in lines:
             if ln.startswith(f"{sym}="):
@@ -694,40 +824,162 @@ def audit_kernel_early_boot_config(
                 break
         status[sym] = val
 
+    dtb_info = _inspect_dtb_enabled_compatibles(dtb_path)
     mod_list_path = unpacked_initramfs / "etc/trial-initramfs-modules.list"
     listed_mods = [
         ln.strip() for ln in mod_list_path.read_text(encoding="utf-8").splitlines()
         if ln.strip() and not ln.strip().startswith("#")
     ] if mod_list_path.is_file() else []
 
+    mod_root = (unpacked_initramfs / "lib/modules" / krel) if krel else None
     bundled_kos: List[str] = []
-    if krel and (unpacked_initramfs / "lib/modules" / krel).is_dir():
+    if mod_root and mod_root.is_dir():
         bundled_kos = sorted(
-            str(p.relative_to(unpacked_initramfs / "lib/modules" / krel))
-            for p in (unpacked_initramfs / "lib/modules" / krel).rglob("*.ko*")
+            str(p.relative_to(mod_root))
+            for p in mod_root.rglob("*.ko*")
         )
 
     blockers: List[str] = []
-    for sym in ("CONFIG_BLK_DEV_INITRD", "CONFIG_RD_ZSTD", "CONFIG_USB", "CONFIG_USB_DWC3", "CONFIG_USB_XHCI_HCD", "CONFIG_SCSI", "CONFIG_BLK_DEV_SD", "CONFIG_USB_STORAGE", "CONFIG_EXT4_FS"):
+
+    # 1. Validate EVERY board-required symbol for early USB-C trial boot (including QMP_COMBO, SNPS_EUSB2, EUSB2_REPEATER!)
+    req_symbols = [
+        "CONFIG_BLK_DEV_INITRD",
+        "CONFIG_RD_ZSTD",
+        "CONFIG_USB",
+        "CONFIG_USB_DWC3",
+        "CONFIG_USB_DWC3_QCOM",
+        "CONFIG_USB_XHCI_HCD",
+        "CONFIG_USB_XHCI_PLATFORM",
+        "CONFIG_PHY_QCOM_QMP_COMBO",
+        "CONFIG_PHY_SNPS_EUSB2",
+        "CONFIG_PHY_QCOM_EUSB2_REPEATER",
+        "CONFIG_SCSI",
+        "CONFIG_BLK_DEV_SD",
+        "CONFIG_USB_STORAGE",
+        "CONFIG_EXT4_FS",
+    ]
+    for sym in req_symbols:
         if status.get(sym) not in ("y", "m"):
             blockers.append(f"{sym}={status.get(sym)}")
-    # At least one QCOM USB PHY should be y or m
-    if status.get("CONFIG_PHY_QCOM_QMP_USB") not in ("y", "m") and status.get("CONFIG_PHY_QCOM_SNPS_FEMTO_V2") not in ("y", "m"):
-        blockers.append("NO_QCOM_USB_PHY_ENABLED")
 
-    modular_syms = [k for k, v in status.items() if v == "m"]
-    if modular_syms and not listed_mods:
-        blockers.append(f"MODULAR_DRIVERS_NOT_LISTED_FOR_MODPROBE:{modular_syms}")
+    modular_req_syms = [sym for sym in req_symbols if status.get(sym) == "m"]
+    if modular_req_syms and not listed_mods:
+        blockers.append(f"MODULAR_REQUIRED_DRIVERS_NOT_LISTED:{modular_req_syms}")
+
+    # 2. Strictly validate EVERY module listed in /etc/trial-initramfs-modules.list:
+    #    modules.dep exists, module resolves, .ko* exists, ALL transitive deps exist, and vermagic == krel!
+    verified_listed_modules: Dict[str, object] = {}
+    if listed_mods:
+        dep_file = (mod_root / "modules.dep") if mod_root else None
+        if not mod_root or not dep_file or not dep_file.is_file():
+            blockers.append(f"MODULES_DEP_MISSING_IN_INITRAMFS:{krel}")
+        else:
+            dep_map: Dict[str, List[str]] = {}
+            stem_to_rel: Dict[str, str] = {}
+            for ln in dep_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ":" not in ln:
+                    continue
+                lhs, rhs = ln.split(":", 1)
+                lhs = lhs.strip()
+                deps = [d.strip() for d in rhs.split() if d.strip()]
+                dep_map[lhs] = deps
+                stem = Path(lhs).name.split(".ko", 1)[0]
+                stem_to_rel[stem] = lhs
+                stem_to_rel[stem.replace("-", "_")] = lhs
+                stem_to_rel[stem.replace("_", "-")] = lhs
+
+            for mname in listed_mods:
+                rel = stem_to_rel.get(mname) or stem_to_rel.get(mname.replace("-", "_"))
+                if not rel:
+                    blockers.append(f"MODULE_UNRESOLVED_IN_MODULES_DEP:{mname}")
+                    continue
+                # Walk transitive closure
+                closure: List[str] = []
+                seen = set()
+                stack = [rel]
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    closure.append(cur)
+                    for d in dep_map.get(cur, []):
+                        stack.append(d)
+
+                missing_files = [r for r in closure if not (mod_root / r).is_file()]
+                if missing_files:
+                    blockers.append(f"MODULE_FILES_MISSING_IN_INITRAMFS:{mname}:{missing_files}")
+                    continue
+
+                vermagic_errors = []
+                for r in closure:
+                    vm = _extract_ko_vermagic(mod_root / r)
+                    if not vm or (krel and vm.split()[0] != krel):
+                        vermagic_errors.append(f"{r}({vm!r})")
+                if vermagic_errors:
+                    blockers.append(f"MODULE_VERMAGIC_MISMATCH:{mname}:{vermagic_errors}")
+                    continue
+
+                verified_listed_modules[mname] = {"ko_rel": rel, "transitive_closure": closure, "vermagic_ok": True}
+
+    # 3. Build structured DTB -> compatible -> driver -> config -> stage dependency table
+    dependency_matrix = []
+    for spec in CAIHONG_USB_DEPENDENCY_SPEC:
+        cfg_vals = {c: status.get(c, "unset") for c in spec["configs"]}
+        matched_nodes = {c: dtb_info["enabled_compatibles"].get(c) for c in spec["dtb_compatibles"] if c in dtb_info["enabled_compatibles"]}
+        if all(v == "y" for v in cfg_vals.values()):
+            stage = "kernel_builtin_before_initramfs"
+        elif any(v == "m" for v in cfg_vals.values()):
+            stage = "module_requires_initramfs_or_rootfs"
+        else:
+            stage = "disabled_or_unset"
+        dependency_matrix.append({
+            "component": spec["component"],
+            "dtb_matched_nodes": matched_nodes,
+            "dtb_compatibles": spec["dtb_compatibles"],
+            "driver_file": spec["driver_file"],
+            "configs": cfg_vals,
+            "required_for_usb_mount": spec["required_for_usb_mount"],
+            "first_available_stage": stage,
+            "notes": spec["notes"],
+        })
+
+    # 4. Explicit SM8650 USB-C host-role / ADSP bootstrap dependency cycle analysis
+    adsp_fw_dir = unpacked_initramfs / "lib/firmware/qcom/sm8650/oneplus/caihong"
+    adsp_mbn_in_initramfs = (adsp_fw_dir / "adsp.mbn").is_file()
+    adsp_dtb_in_initramfs = (adsp_fw_dir / "adsp_dtb.mbn").is_file()
+    q6v5_pas_cfg = status.get("CONFIG_QCOM_Q6V5_PAS", "unset")
+    bootstrap_analysis = {
+        "usb_role_switch_stack_builtin": all(
+            status.get(c) == "y"
+            for c in ("CONFIG_TYPEC", "CONFIG_TYPEC_UCSI", "CONFIG_UCSI_PMIC_GLINK", "CONFIG_QCOM_PMIC_GLINK", "CONFIG_RPMSG_QCOM_GLINK_SMEM")
+        ),
+        "CONFIG_QCOM_Q6V5_PAS": q6v5_pas_cfg,
+        "adsp_mbn_in_initramfs": adsp_mbn_in_initramfs,
+        "adsp_dtb_in_initramfs": adsp_dtb_in_initramfs,
+        "potential_bootstrap_cycle": (q6v5_pas_cfg != "y") or (not adsp_mbn_in_initramfs) or (not adsp_dtb_in_initramfs),
+        "cycle_assessment": (
+            "UNRESOLVED_OFFLINE_HARDWARE_RISK: Switching single USB-C port from PC fastboot (peripheral) "
+            "to USB flash drive (host + VBUS) uses usb-role-switch -> ucsi_glink -> pmic_glink -> ADSP. "
+            "CONFIG_QCOM_Q6V5_PAS is modular (=m) and proprietary adsp.mbn/adsp_dtb.mbn are absent from public initramfs. "
+            "If bootloader (ABL) does not keep ADSP/PMIC GLINK active across fastboot boot, Linux cannot start ADSP "
+            "before mounting the USB rootfs unless qcom_q6v5_pas + verified ADSP firmware are staged locally in initramfs."
+        ),
+    }
 
     return {
         "audited": True,
         "config_path": str(kconfig_path),
+        "dtb_inspection": dtb_info,
         "symbols": status,
-        "modular_symbols": modular_syms,
+        "modular_required_symbols": modular_req_syms,
         "initramfs_modprobe_list": listed_mods,
         "initramfs_bundled_kos": bundled_kos,
+        "verified_listed_modules": verified_listed_modules,
+        "dependency_matrix": dependency_matrix,
+        "usb_c_bootstrap_analysis": bootstrap_analysis,
         "kernel_driver_blockers": blockers,
-        "note": "Kernel .config & module dependency closure audit ONLY; real hardware USB-C VBUS/host enumeration remains NOT_TESTED.",
+        "note": "Kernel .config, DTB & module dependency closure audit ONLY; real hardware USB-C VBUS/host enumeration remains NOT_TESTED.",
     }
 
 
@@ -738,8 +990,10 @@ def verify_trial_boot_candidate(
     kernel_ref_dir: Optional[Path] = None,
     require_userland_bins: bool = True,
     require_trial_rootfs: bool = False,
+    strict_delivery: bool = False,
+    report_out: Optional[Path] = None,
 ) -> Dict[str, object]:
-    """Verify paired standalone trial boot image + initramfs + trial ext4 rootfs + ARM64 runtime."""
+    """Verify paired standalone trial boot image + initramfs + trial ext4 rootfs + ARM64 runtime + kernel config."""
     boot_img = trial_dir / "boot-trial-usb-v2.img"
     if not boot_img.is_file():
         raise TrialCandidateError("TRIAL_BOOT_MISSING", f"Missing trial boot image: {boot_img}")
@@ -754,8 +1008,26 @@ def verify_trial_boot_candidate(
             )
 
     manifest_path = trial_dir / "trial-initramfs-manifest.json"
+    if strict_delivery and not manifest_path.is_file():
+        raise TrialCandidateError("STRICT_DELIVERY_EVIDENCE_MISSING", f"Missing trial-initramfs-manifest.json in {trial_dir}")
     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     krel = manifest_data.get("kernel_release")
+
+    # Auto-fallback to bundle-level kernel-candidate.config if kernel_ref_dir not explicitly given
+    if kernel_ref_dir is None:
+        bundle_cfg = trial_dir.parent / "kernel-candidate.config"
+        if bundle_cfg.is_file():
+            kernel_ref_dir = bundle_cfg
+    if strict_delivery and kernel_ref_dir is None:
+        raise TrialCandidateError("STRICT_DELIVERY_EVIDENCE_MISSING", "Strict delivery verification requires --kernel-ref or bundle kernel-candidate.config")
+
+    standalone_cpio = trial_dir / "initramfs-trial-usb.cpio.zst"
+    if strict_delivery and not standalone_cpio.is_file():
+        raise TrialCandidateError("STRICT_DELIVERY_EVIDENCE_MISSING", f"Missing standalone {standalone_cpio}")
+
+    trial_rootfs_zst = trial_dir / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+    if (strict_delivery or require_trial_rootfs) and not trial_rootfs_zst.is_file():
+        raise TrialCandidateError("STRICT_DELIVERY_EVIDENCE_MISSING", f"Missing paired USB trial ext4 image: {trial_rootfs_zst}")
 
     with tempfile.TemporaryDirectory(prefix="caihong-verify-trial-") as td:
         tmp = Path(td)
@@ -799,7 +1071,6 @@ def verify_trial_boot_candidate(
             raise TrialCandidateError("TRIAL_RAMDISK_FILE_MISSING", "Unpacked ramdisk missing or empty")
 
         ramdisk_sha = _sha256(ramdisk)
-        standalone_cpio = trial_dir / "initramfs-trial-usb.cpio.zst"
         ramdisk_matches_standalone = None
         if standalone_cpio.is_file():
             standalone_sha = _sha256(standalone_cpio)
@@ -821,13 +1092,48 @@ def verify_trial_boot_candidate(
 
         initramfs_report = verify_unpacked_initramfs(ramdisk_root, require_userland_bins=require_userland_bins)
 
-        # Inspect paired USB trial ext4 image if present (or required)
-        trial_rootfs_zst = trial_dir / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+        kernel_cfg_report = audit_kernel_early_boot_config(
+            kernel_ref_dir=kernel_ref_dir,
+            unpacked_initramfs=ramdisk_root,
+            krel=krel,
+            dtb_path=unpacked / "dtb",
+        )
+        blockers = list(kernel_cfg_report.get("kernel_driver_blockers", []))
+        if strict_delivery and not kernel_cfg_report.get("audited"):
+            blockers.append("KERNEL_CONFIG_NOT_AUDITED")
+
+        if blockers:
+            fail_report = {
+                "trial_candidate_verified": False,
+                "verification_scope": "FAILED",
+                "strict_delivery": strict_delivery,
+                "status": "FAILED_EARLY_BOOT_BLOCKERS",
+                "hardware_test": "NOT_TESTED",
+                "trial_boot_hardware_test": "NOT_TESTED",
+                "arch_restore": "NOT_VERIFIED",
+                "device_write_authorized": False,
+                "boot_image_sha256": trial_sha,
+                "ramdisk_sha256": ramdisk_sha,
+                "ramdisk_matches_standalone": ramdisk_matches_standalone,
+                "cmdline": cmdline,
+                "ramdisk_bytes": int(m_ram.group(1)),
+                "initramfs": initramfs_report,
+                "kernel_early_boot_config": kernel_cfg_report,
+                "blocking_errors": blockers,
+            }
+            if report_out:
+                report_out.parent.mkdir(parents=True, exist_ok=True)
+                report_out.write_text(json.dumps(fail_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            raise TrialCandidateError(
+                "KERNEL_EARLY_BOOT_BLOCKERS",
+                f"Early-boot kernel/module blockers prevent verification pass: {blockers}",
+            )
+
         extracted_policy_root = tmp / "extracted-trial-policy"
         rootfs_report: Optional[Dict[str, object]] = None
         e2e_sim_report: Optional[Dict[str, object]] = None
 
-        if trial_rootfs_zst.is_file() or require_trial_rootfs:
+        if trial_rootfs_zst.is_file():
             rootfs_report = verify_trial_rootfs_image(
                 trial_rootfs_zst=trial_rootfs_zst,
                 expected_uuid=cmdline_uuid,
@@ -846,11 +1152,21 @@ def verify_trial_boot_candidate(
             expected_uuid=cmdline_uuid,
             extracted_policy_root=extracted_policy_root if extracted_policy_root.is_dir() else None,
         )
+        if strict_delivery and not arm64_qemu_report.get("executed"):
+            raise TrialCandidateError(
+                "STRICT_DELIVERY_EVIDENCE_MISSING",
+                f"Strict delivery requires ARM64 QEMU userland verification: {arm64_qemu_report.get('reason')}",
+            )
 
-        kernel_cfg_report = audit_kernel_early_boot_config(
-            kernel_ref_dir=kernel_ref_dir,
-            unpacked_initramfs=ramdisk_root,
-            krel=krel,
+        all_required_evidence_present = bool(
+            manifest_data
+            and ramdisk_matches_standalone is True
+            and rootfs_report is not None
+            and arm64_qemu_report.get("executed") is True
+            and kernel_cfg_report.get("audited") is True
+        )
+        scope = "STRICT_DELIVERY_PASSED" if (all_required_evidence_present and not blockers) else (
+            "FAILED" if blockers else "LIMITED_LOCAL_INCOMPLETE"
         )
 
         uuid_consistency = {
@@ -862,25 +1178,158 @@ def verify_trial_boot_candidate(
             "all_consistent": True,
         }
 
-    return {
-        "trial_candidate_verified": True,
-        "status": "OFFLINE_BOOT_CANDIDATE_NOT_HARDWARE_TESTED",
-        "hardware_test": "NOT_TESTED",
-        "trial_boot_hardware_test": "NOT_TESTED",
-        "arch_restore": "NOT_VERIFIED",
-        "device_write_authorized": False,
-        "boot_image_sha256": trial_sha,
-        "ramdisk_sha256": ramdisk_sha,
-        "ramdisk_matches_standalone": ramdisk_matches_standalone,
-        "cmdline": cmdline,
-        "ramdisk_bytes": int(m_ram.group(1)),
-        "uuid_consistency": uuid_consistency,
-        "initramfs": initramfs_report,
-        "trial_rootfs": rootfs_report,
-        "e2e_init_simulation": e2e_sim_report,
-        "arm64_userland_qemu": arm64_qemu_report,
-        "kernel_early_boot_config": kernel_cfg_report,
-    }
+        report = {
+            "trial_candidate_verified": (len(blockers) == 0),
+            "verification_scope": scope,
+            "strict_delivery": strict_delivery,
+            "status": "OFFLINE_BOOT_CANDIDATE_NOT_HARDWARE_TESTED",
+            "hardware_test": "NOT_TESTED",
+            "trial_boot_hardware_test": "NOT_TESTED",
+            "arch_restore": "NOT_VERIFIED",
+            "device_write_authorized": False,
+            "boot_image_sha256": trial_sha,
+            "ramdisk_sha256": ramdisk_sha,
+            "ramdisk_matches_standalone": ramdisk_matches_standalone,
+            "cmdline": cmdline,
+            "ramdisk_bytes": int(m_ram.group(1)),
+            "uuid_consistency": uuid_consistency,
+            "initramfs": initramfs_report,
+            "trial_rootfs": rootfs_report,
+            "e2e_init_simulation": e2e_sim_report,
+            "arm64_userland_qemu": arm64_qemu_report,
+            "kernel_early_boot_config": kernel_cfg_report,
+            "blocking_errors": blockers,
+        }
+
+        if report_out:
+            report_out.parent.mkdir(parents=True, exist_ok=True)
+            report_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        if blockers:
+            raise TrialCandidateError(
+                "KERNEL_EARLY_BOOT_BLOCKERS",
+                f"Early-boot kernel/module blockers prevent verification pass: {blockers}",
+            )
+
+        return report
+
+
+def run_trial_negative_suite(
+    trial_dir: Path,
+    mkbootimg_dir: Path,
+    install_boot_img: Optional[Path],
+    kernel_ref_dir: Optional[Path],
+) -> Dict[str, object]:
+    """Run semantic negative checks on disposable copies of the REAL trial artifacts and record blocking results."""
+    cases = []
+
+    def _record(name: str, expected_code: str, fn):
+        try:
+            fn()
+            raise TrialCandidateError("NEGATIVE_CASE_UNEXPECTEDLY_PASSED", f"Negative case '{name}' passed but MUST fail with {expected_code}")
+        except TrialCandidateError as exc:
+            if exc.code == "NEGATIVE_CASE_UNEXPECTEDLY_PASSED":
+                raise
+            matched = (exc.code == expected_code)
+            cases.append({
+                "case": name,
+                "expected_code": expected_code,
+                "actual_code": exc.code,
+                "matched": matched,
+                "exit_code": 1,
+                "blocks_release": True,
+                "reason": exc.message,
+            })
+            if not matched:
+                raise TrialCandidateError("NEGATIVE_CASE_WRONG_CODE", f"Case '{name}' raised {exc.code} instead of {expected_code}: {exc.message}")
+
+    with tempfile.TemporaryDirectory(prefix="caihong-trial-negs-") as td:
+        tmp = Path(td)
+
+        # Case 1: Synthetic CONFIG_EXT4_FS=n against real trial bundle -> MUST fail with KERNEL_EARLY_BOOT_BLOCKERS
+        k_bad_ext4 = tmp / "k_bad_ext4"
+        k_bad_ext4.mkdir()
+        (k_bad_ext4 / "config").write_text("# CONFIG_EXT4_FS is not set\nCONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_ZSTD=y\n", encoding="utf-8")
+        _record(
+            "real_bundle_synthetic_ext4_disabled",
+            "KERNEL_EARLY_BOOT_BLOCKERS",
+            lambda: verify_trial_boot_candidate(
+                trial_dir, mkbootimg_dir, install_boot_img=install_boot_img, kernel_ref_dir=k_bad_ext4, strict_delivery=True
+            ),
+        )
+
+        # Case 2: Synthetic QMP_USB=m with QMP_COMBO=n, SNPS_EUSB2=n, EUSB2_REPEATER=n -> MUST fail
+        k_bad_phy = tmp / "k_bad_phy"
+        k_bad_phy.mkdir()
+        (k_bad_phy / "config").write_text(
+            "CONFIG_BLK_DEV_INITRD=y\nCONFIG_RD_ZSTD=y\nCONFIG_USB=y\nCONFIG_USB_DWC3=y\n"
+            "CONFIG_USB_DWC3_QCOM=y\nCONFIG_USB_XHCI_HCD=y\nCONFIG_USB_XHCI_PLATFORM=y\n"
+            "CONFIG_PHY_QCOM_QMP_USB=m\n# CONFIG_PHY_QCOM_QMP_COMBO is not set\n"
+            "# CONFIG_PHY_SNPS_EUSB2 is not set\n# CONFIG_PHY_QCOM_EUSB2_REPEATER is not set\n"
+            "CONFIG_SCSI=y\nCONFIG_BLK_DEV_SD=y\nCONFIG_USB_STORAGE=y\nCONFIG_EXT4_FS=y\n",
+            encoding="utf-8",
+        )
+        _record(
+            "real_bundle_synthetic_board_phys_disabled",
+            "KERNEL_EARLY_BOOT_BLOCKERS",
+            lambda: verify_trial_boot_candidate(
+                trial_dir, mkbootimg_dir, install_boot_img=install_boot_img, kernel_ref_dir=k_bad_phy, strict_delivery=True
+            ),
+        )
+
+        def _shallow_copy_trial_dir(src: Path, dst: Path) -> None:
+            dst.mkdir(parents=True, exist_ok=True)
+            for item in src.iterdir():
+                target = dst / item.name
+                if item.name.endswith(".ext4.img.zst"):
+                    os.symlink(item.resolve(), target)
+                elif item.is_dir():
+                    shutil.copytree(item, target)
+                else:
+                    shutil.copy2(item, target)
+
+        # Case 3: Missing standalone cpio in strict_delivery mode (copy of real trial_dir without cpio)
+        t_no_cpio = tmp / "t_no_cpio"
+        _shallow_copy_trial_dir(trial_dir, t_no_cpio)
+        cpio_p = t_no_cpio / "initramfs-trial-usb.cpio.zst"
+        if cpio_p.is_file():
+            cpio_p.unlink()
+        _record(
+            "real_bundle_copy_missing_standalone_cpio_strict",
+            "STRICT_DELIVERY_EVIDENCE_MISSING",
+            lambda: verify_trial_boot_candidate(
+                t_no_cpio, mkbootimg_dir, install_boot_img=install_boot_img, kernel_ref_dir=kernel_ref_dir, strict_delivery=True
+            ),
+        )
+
+        # Case 4: Missing kernel_ref & bundle config in strict_delivery mode
+        t_no_cfg = tmp / "t_no_cfg" / "trial-usb"
+        _shallow_copy_trial_dir(trial_dir, t_no_cfg)
+        _record(
+            "real_bundle_copy_missing_kernel_config_strict",
+            "STRICT_DELIVERY_EVIDENCE_MISSING",
+            lambda: verify_trial_boot_candidate(
+                t_no_cfg, mkbootimg_dir, install_boot_img=install_boot_img, kernel_ref_dir=None, strict_delivery=True
+            ),
+        )
+
+        # Case 5: Tampered manifest trial_uuid on disposable copy of real trial_dir -> MUST fail
+        t_bad_uuid = tmp / "t_bad_uuid"
+        _shallow_copy_trial_dir(trial_dir, t_bad_uuid)
+        man_p = t_bad_uuid / "trial-initramfs-manifest.json"
+        if man_p.is_file():
+            man_obj = json.loads(man_p.read_text(encoding="utf-8"))
+            man_obj["trial_uuid"] = "00000000-0000-4000-8000-000000000000"
+            man_p.write_text(json.dumps(man_obj, indent=2) + "\n", encoding="utf-8")
+            _record(
+                "real_bundle_copy_manifest_uuid_tampered",
+                "TRIAL_UUID_MISMATCH_MANIFEST",
+                lambda: verify_trial_boot_candidate(
+                    t_bad_uuid, mkbootimg_dir, install_boot_img=install_boot_img, kernel_ref_dir=kernel_ref_dir, strict_delivery=True
+                ),
+            )
+
+    return {"negative_cases_total": len(cases), "all_blocked_as_expected": True, "cases": cases}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -890,22 +1339,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--install-boot-img", type=Path, default=None)
     ap.add_argument("--kernel-ref", type=Path, default=None)
     ap.add_argument("--require-trial-rootfs", action="store_true")
+    ap.add_argument("--strict-delivery", action="store_true", help="Fail if any required evidence (config, manifest, cpio, trial ext4, QEMU) is missing")
+    ap.add_argument("--limited-local", action="store_true", help="Allow partial local verification when host lacks QEMU or kernel ref (marked LIMITED_LOCAL_INCOMPLETE)")
+    ap.add_argument("--run-trial-negatives", action="store_true", help="Run semantic negative checks on disposable copies of the real trial bundle")
+    ap.add_argument("--negatives-out", type=Path, default=None)
     ap.add_argument("--report-out", type=Path, default=None)
     args = ap.parse_args(argv)
 
+    strict_mode = bool(args.strict_delivery and not args.limited_local)
     rep = verify_trial_boot_candidate(
         trial_dir=args.trial_dir,
         mkbootimg_dir=args.mkbootimg_dir,
         install_boot_img=args.install_boot_img,
         kernel_ref_dir=args.kernel_ref,
         require_userland_bins=True,
-        require_trial_rootfs=args.require_trial_rootfs,
+        require_trial_rootfs=args.require_trial_rootfs or strict_mode,
+        strict_delivery=strict_mode,
+        report_out=args.report_out,
     )
-    text = json.dumps(rep, indent=2, ensure_ascii=False) + "\n"
-    if args.report_out:
-        args.report_out.parent.mkdir(parents=True, exist_ok=True)
-        args.report_out.write_text(text, encoding="utf-8")
-    print(text)
+    if args.run_trial_negatives:
+        neg_rep = run_trial_negative_suite(
+            trial_dir=args.trial_dir,
+            mkbootimg_dir=args.mkbootimg_dir,
+            install_boot_img=args.install_boot_img,
+            kernel_ref_dir=args.kernel_ref,
+        )
+        rep["trial_negative_tests"] = neg_rep
+        if args.negatives_out:
+            args.negatives_out.parent.mkdir(parents=True, exist_ok=True)
+            args.negatives_out.write_text(json.dumps(neg_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.report_out:
+            args.report_out.write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
 
 

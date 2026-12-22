@@ -6,6 +6,7 @@ REPORT_DIR=""
 KERNEL_REF=""
 MKBOOTIMG_DIR=""
 OFFLINE_ONLY=0
+LIMITED_LOCAL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -14,6 +15,7 @@ while [[ $# -gt 0 ]]; do
     --kernel-ref) KERNEL_REF="$2"; shift 2 ;;
     --mkbootimg-dir) MKBOOTIMG_DIR="$2"; shift 2 ;;
     --offline) OFFLINE_ONLY=1; shift ;;
+    --limited-local) LIMITED_LOCAL=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
@@ -95,6 +97,12 @@ TRIAL_VER_PY="$SCRIPT_DIR/verify_trial_candidate.py"
 if [[ ! -f "$TRIAL_VER_PY" && -f "$IN_DIR/verify_trial_candidate.py" ]]; then
   TRIAL_VER_PY="$IN_DIR/verify_trial_candidate.py"
 fi
+
+if [[ -d "$IN_DIR/trial-usb" && ! -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
+  echo "ERROR: trial-usb directory exists but boot-trial-usb-v2.img is missing; refusing to skip verification." >&2
+  exit 1
+fi
+
 if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
   echo "[verify] 5. Independently unpacking & verifying standalone USB trial boot candidate..."
   if [[ ! -f "$TRIAL_VER_PY" ]]; then
@@ -104,6 +112,13 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
   TRIAL_EXTRA=()
   if [[ -n "$KERNEL_REF" ]]; then
     TRIAL_EXTRA+=(--kernel-ref "$KERNEL_REF")
+  elif [[ -f "$IN_DIR/kernel-candidate.config" ]]; then
+    TRIAL_EXTRA+=(--kernel-ref "$IN_DIR/kernel-candidate.config")
+  fi
+  if (( LIMITED_LOCAL == 1 )); then
+    TRIAL_EXTRA+=(--limited-local)
+  else
+    TRIAL_EXTRA+=(--strict-delivery --run-trial-negatives --negatives-out "$REPORT_DIR/trial-negative-tests.json")
   fi
   python3 "$TRIAL_VER_PY" \
     --trial-dir "$IN_DIR/trial-usb" \
