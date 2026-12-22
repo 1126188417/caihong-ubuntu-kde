@@ -111,6 +111,8 @@ def audit_ext4_root(ext4_img: Path, label: str, zram_expected: bool = True) -> D
     content_errors: List[str] = []
 
     req_paths = list(REQUIRED_PATHS)
+    if label in ("install_rootfs_ext4", "trial_usb_rootfs_ext4"):
+        req_paths.extend(["/usr/bin/apt-get", "/usr/bin/apt-cache"])
     if not zram_expected:
         req_paths = [p for p in req_paths if "60-caihong-8gb.conf" not in p]
 

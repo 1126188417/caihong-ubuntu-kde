@@ -24,7 +24,7 @@ mkdir -p "$ROOTFS_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 PKGS=(
-  systemd systemd-sysv systemd-oomd dbus udev polkitd sudo ca-certificates locales tzdata
+  apt ubuntu-keyring kmod python3 systemd systemd-sysv systemd-oomd dbus udev polkitd sudo ca-certificates locales tzdata
   network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber alsa-ucm-conf
   iio-sensor-proxy
   libgl1-mesa-dri mesa-vulkan-drivers
@@ -49,6 +49,7 @@ mmdebstrap \
   --components="main,universe" \
   --include="$PKG_CSV" \
   --dpkgopt='path-exclude=/usr/share/doc/*' \
+  --customize-hook='chroot "$1" apt-cache show --no-all-versions jq:arm64 > "$1/tmp/caihong-apt-check.txt"' \
   "$UBUNTU_SUITE" \
   "$ROOTFS_DIR" \
   "deb ${UBUNTU_MIRROR} ${UBUNTU_SUITE} main universe" \
@@ -75,11 +76,13 @@ for grp in sudo video audio render netdev plugdev; do
   chroot "$ROOTFS_DIR" getent group "$grp" >/dev/null || chroot "$ROOTFS_DIR" groupadd --system "$grp"
 done
 
-# Verify APT/PackageKit metadata query for an ARM64 package inside isolated chroot (read-only)
-chroot "$ROOTFS_DIR" apt-cache show --no-all-versions jq:arm64 > "$OUT_DIR/apt-arm64-query-sample.txt"
+# Query from within the target before mmdebstrap cleans package lists.
+test -x "$ROOTFS_DIR/usr/bin/apt-cache"
+test -x "$ROOTFS_DIR/usr/bin/apt-get"
+mv "$ROOTFS_DIR/tmp/caihong-apt-check.txt" "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -Fx 'Architecture: arm64' "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -E '^(Package|Version|Architecture):' "$OUT_DIR/apt-arm64-query-sample.txt"
-
+chroot "$ROOTFS_DIR" dpkg-query -W apt bluez packagekit plasma-discover plasma-desktop powerdevil fcitx5
 ln -sf /lib/systemd/system/graphical.target "$ROOTFS_DIR/etc/systemd/system/default.target"
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/caihong-firstboot.service \
