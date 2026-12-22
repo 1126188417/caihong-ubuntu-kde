@@ -184,6 +184,22 @@ for py_dir in py_lib_candidates:
                 collect_elf_deps(so)
         break
 PYEOF
+  # Ubuntu 26.04 minbase omits util-linux-extra (switch_root); populate pinned ARM64 busybox-static
+  if [[ ! -x "$INITRAMFS_ROOT/sbin/switch_root" ]]; then
+    BB_URL="http://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.37.0-7ubuntu1_arm64.deb"
+    BB_SHA="fcf50794faf920455895d7ef103d1c54b9ebf7f18d2e52982dbf3903b7769592"
+    BB_DEB="$WORK_DIR/busybox-static_arm64.deb"
+    curl -fsSL "$BB_URL" -o "$BB_DEB"
+    echo "${BB_SHA}  ${BB_DEB}" | sha256sum -c -
+    BB_EX="$WORK_DIR/busybox-ex"
+    mkdir -p "$BB_EX"
+    dpkg-deb -x "$BB_DEB" "$BB_EX"
+    BB_BIN="$(find "$BB_EX" -type f -name busybox | head -n1)"
+    [[ -n "$BB_BIN" ]] || { echo "ERROR: busybox binary not found in busybox-static deb" >&2; exit 1; }
+    install -m 0755 "$BB_BIN" "$INITRAMFS_ROOT/bin/busybox"
+    ln -sf ../bin/busybox "$INITRAMFS_ROOT/sbin/switch_root"
+    [[ -x "$INITRAMFS_ROOT/sbin/poweroff" ]] || ln -sf ../bin/busybox "$INITRAMFS_ROOT/sbin/poweroff"
+  fi
   ARM64_USERLAND_POPULATED="true"
 fi
 
