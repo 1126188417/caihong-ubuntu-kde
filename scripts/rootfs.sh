@@ -24,14 +24,19 @@ mkdir -p "$ROOTFS_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 PKGS=(
-  systemd systemd-sysv dbus udev polkitd sudo ca-certificates locales tzdata
-  network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber
+  systemd systemd-sysv systemd-oomd dbus udev polkitd sudo ca-certificates locales tzdata
+  network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber alsa-ucm-conf
+  iio-sensor-proxy
   libgl1-mesa-dri mesa-vulkan-drivers
   plasma-desktop plasma-workspace plasma-session-wayland kwin-wayland
-  dolphin konsole plasma-discover packagekit
-  sddm sddm-theme-breeze powerdevil kscreen
-  fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
-  fonts-noto-cjk fonts-ubuntu yaru-theme-icon
+  breeze breeze-icon-theme yaru-theme-icon
+  dolphin konsole ark kate plasma-nm bluedevil
+  plasma-discover packagekit polkit-kde-agent-1
+  sddm sddm-theme-breeze powerdevil kscreen kde-config-screenlocker
+  fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-config-qt
+  fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
+  maliit-keyboard
+  language-pack-zh-hans language-pack-kde-zh-hans fonts-noto-cjk fonts-ubuntu
   systemd-zram-generator
   curl jq file less vim-tiny
 )
@@ -57,6 +62,16 @@ rsync -a overlay/ "$ROOTFS_DIR/"
 if [[ "${ENABLE_ZRAM_DEFAULT:-true}" != "true" ]]; then
   rm -f "$ROOTFS_DIR/etc/systemd/zram-generator.conf.d/60-caihong-8gb.conf"
 fi
+
+# Enable zh_CN.UTF-8 and en_US.UTF-8 cleanly in /etc/locale.gen before locale-gen
+if [[ -f "$ROOTFS_DIR/etc/locale.gen" ]]; then
+  sed -i 's/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' "$ROOTFS_DIR/etc/locale.gen"
+  sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$ROOTFS_DIR/etc/locale.gen"
+  chroot "$ROOTFS_DIR" locale-gen || true
+fi
+
+# Verify APT/PackageKit metadata query for an ARM64 package inside isolated chroot (read-only)
+chroot "$ROOTFS_DIR" apt-cache show --no-all-versions jq > "$OUT_DIR/apt-arm64-query-sample.txt" 2>&1 || true
 
 ln -sf /lib/systemd/system/graphical.target "$ROOTFS_DIR/etc/systemd/system/default.target"
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 # Offline first-boot interactive user creation on TTY1.
-# NOTE: Requires an external USB-C / OTG or paired hardware keyboard on TTY1
-# (no on-screen virtual keyboard is available before KDE Plasma / SDDM starts).
-# Never creates hardcoded credentials, empty passwords, or root auto-login.
+# NOTE: Because the tablet has a single USB-C port (occupied by the trial USB root),
+# use either a USB-C hub with a wired USB keyboard coexisting on the same USB bus
+# or the OnePlus Pogo wired keyboard on TTY1. Bluetooth and SDDM virtual keyboards
+# are NOT assumed available on TTY1.
+# Never creates hardcoded credentials, empty passwords, root auto-login, or password logs.
 
 PASSWD_FILE="${CAIHONG_PASSWD_FILE:-/etc/passwd}"
 USERADD_CMD="${CAIHONG_USERADD_CMD:-useradd}"
@@ -16,7 +19,7 @@ if awk -F: '$3 >= 1000 && $3 < 65534 {found=1} END {exit !found}' "$PASSWD_FILE"
 fi
 
 echo "=== OnePlus Pad Pro Ubuntu 26.04 KDE 首次启动用户创建 ==="
-echo "提示：TTY1 首次向导需要外接 USB-C 键盘输入，不支持虚拟触控键盘。"
+echo "提示：TTY1 首次向导需要通过 USB-C 扩展坞外接有线键盘或 Pogo 触点键盘输入；不依赖蓝牙或触控软键盘。"
 
 attempt=0
 while (( attempt < MAX_ATTEMPTS )); do
