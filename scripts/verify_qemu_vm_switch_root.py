@@ -157,6 +157,8 @@ def _prepare_vm_initramfs(
             norm_deps = [d[:-4] if d.endswith(".ko.zst") else d for d in dep_map.get(rel, [])]
             norm_dep_lines.append(f"{norm_rel}: {' '.join(norm_deps)}".rstrip())
 
+        if not staged_vm_modules:
+            raise RuntimeError(f"Expected modular VM drivers {modular_vm_drivers} for {vm_krel} but staged 0 .ko files")
         (dst_mod_root / "modules.dep").write_text("\n".join(norm_dep_lines) + "\n", encoding="utf-8")
         mod_list_p = ir_dir / "etc/trial-initramfs-modules.list"
         existing = [ln.strip() for ln in mod_list_p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")] if mod_list_p.is_file() else []
@@ -252,6 +254,7 @@ def _run_vm_case(
         "-m", "1536",
         "-nographic",
         "-no-reboot",
+        "-nic", "none",
         "-kernel", str(kernel_img),
         "-initrd", str(initrd_img),
         "-append", cmdline,
@@ -416,8 +419,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             m_ex.mkdir()
             subprocess.run(["dpkg-deb", "-x", str(args.vm_modules_deb), str(m_ex)], check=True)
             for cand in (m_ex / "lib/modules" / vm_krel, m_ex / "usr/lib/modules" / vm_krel):
-                if (cand / "modules.dep").is_file():
+                if cand.is_dir():
                     vm_mod_root = cand
+                    if not (cand / "modules.dep").is_file():
+                        depmod_bin = _find_bin("depmod")
+                        base_dir = cand.parent.parent.parent
+                        subprocess.run([depmod_bin, "-b", str(base_dir), vm_krel], check=True, capture_output=True)
                     break
             for cfg in m_ex.rglob("config-*"):
                 if cfg.is_file():
@@ -576,6 +583,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.report_out.parent.mkdir(parents=True, exist_ok=True)
     args.report_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(report["case_verdicts"], indent=2, ensure_ascii=False))
+    if not all_passed and first_failure is not None:
+        print("FIRST_FAILURE:", json.dumps(first_failure, indent=2, ensure_ascii=False))
     return 0 if all_passed else 1
 
 
