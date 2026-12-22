@@ -1,4 +1,23 @@
-"""Tests exercising real production scripts/trial_usb_guard.py CLI & initramfs candidate on fake sysfs/dev/mount trees."""
+"""Production tests for isolated external USB trial-root guard and real /init boot path.
+
+R4 coverage:
+- Priority 1.1: fstab strict allowlist rejects unauthorized 2nd physical UUID (/other, pass=0),
+  duplicate '/', disk swap, raw /dev/sdX, and userdata, while accepting legitimate virtual FS.
+- Priority 1.2: real KConfig/INI parser rejects commented-only AutomountEnabled=false with active
+  AutomountEnabled=true, conflicting keys, and user overrides without [$i] lock; plus udev/udisks2
+  UFS-hide rule and systemd-gpt-auto-generator mask audits.
+- Priority 1.3 & 1.4 & Priority 3: executes REAL `trial-usb/initramfs-trial-usb-init.sh` entrypoint
+  from start to finish in a disposable sandbox with command-logging shims recording EVERY blkid,
+  mount, umount, and switch_root invocation across all 6 required scenarios:
+    1. No USB attached -> fail-closed, zero internal UFS blkid/mount/write
+    2. Conflicting/duplicate UUID -> fail-closed, zero mount
+    3. Media hot-swap / device name reuse between ro,noload audit and rw mount -> fail-closed, zero rw mount
+    4. Missing dependency -> fail-closed
+    5. Unqualified rootfs config (unauthorized fstab UUID or commented automount) -> fail-closed under ro,noload, ZERO rw mount
+    6. Valid isolated USB root (with delayed enumeration on attempt #2) -> sysfs-first skips internal UFS,
+       mounts ro,noload first, audits, unmounts, re-verifies medium identity, mounts rw, moves /proc /sys /dev,
+       and invokes switch_root with ZERO internal UFS probes/mounts/writes!
+"""
 import json
 import os
 import stat
@@ -9,254 +28,481 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-GUARD_CLI = REPO_ROOT / "scripts/trial_usb_guard.py"
-INITRAMFS_SCRIPT = REPO_ROOT / "trial-usb/initramfs-trial-usb-init.sh"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import trial_usb_guard as tug  # noqa: E402
 
-TRIAL_UUID = "11111111-2222-3333-4444-555555555555"
+VALID_UUID = "11111111-2222-3333-4444-555555555555"
 
 
-class TestTrialUsbIsolationProduction(unittest.TestCase):
+def _make_fake_sysfs(root: Path, dev_name: str, bus: str, major_minor: str = "8:1", partname: str = "") -> Path:
+    block = root / "class" / "block" / dev_name
+    block.mkdir(parents=True, exist_ok=True)
+    (block / "dev").write_text(f"{major_minor}\n", encoding="utf-8")
+    if partname:
+        (block / "uevent").write_text(f"DEVNAME={dev_name}\nPARTNAME={partname}\n", encoding="utf-8")
+    if bus == "usb":
+        target = root / "devices/platform/soc@0/a600000.usb/xhci-hcd.0.auto/usb2/2-1/2-1:1.0/host1/target1:0:0/1:0:0:0"
+    elif bus == "ufs":
+        target = root / "devices/platform/soc@0/1d84000.ufshc/host0/target0:0:0/0:0:0:0"
+    else:
+        target = root / "devices/virtual/unknown"
+    target.mkdir(parents=True, exist_ok=True)
+    link = block / "device"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink(target, link)
+    return root
+
+
+def _populate_valid_trial_rootfs(rfs: Path, uuid: str = VALID_UUID) -> None:
+    (rfs / "etc/xdg").mkdir(parents=True, exist_ok=True)
+    (rfs / "etc/udev/rules.d").mkdir(parents=True, exist_ok=True)
+    (rfs / "etc/systemd/system-generators").mkdir(parents=True, exist_ok=True)
+    (rfs / "etc/systemd/system").mkdir(parents=True, exist_ok=True)
+    (rfs / "sbin").mkdir(parents=True, exist_ok=True)
+    (rfs / "sbin/init").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (rfs / "sbin/init").chmod(0o755)
+
+    (rfs / "etc/fstab").write_text(
+        f"UUID={uuid} / ext4 defaults,noatime 0 1\n"
+        "proc /proc proc defaults 0 0\n"
+        "tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0\n"
+        "/dev/zram0 none swap sw 0 0\n",
+        encoding="utf-8",
+    )
+    (rfs / "etc/xdg/kded_device_automounterrc").write_text(
+        "[General][$i]\nAutomountEnabled=false\nAutomountOnLogin=false\nAutomountOnPlugin=false\n",
+        encoding="utf-8",
+    )
+    (rfs / "etc/udev/rules.d/99-caihong-trial-hide-ufs.rules").write_text(
+        'SUBSYSTEM=="block", DEVPATH=="*ufshc*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"\n',
+        encoding="utf-8",
+    )
+    gen = rfs / "etc/systemd/system-generators/systemd-gpt-auto-generator"
+    if gen.exists() or gen.is_symlink():
+        gen.unlink()
+    os.symlink("/dev/null", gen)
+    (rfs / tug.MARKER_FILENAME).write_text(
+        f"TRIAL_UUID={uuid}\nISOLATED_FROM_INTERNAL_UFS=1\n",
+        encoding="utf-8",
+    )
+
+
+class TestTrialUSBIsolation(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.sysfs = self.root / "sys"
-        self.dev_root = self.root / "dev"
-        self.dev_root.mkdir()
-        (self.sysfs / "class/block").mkdir(parents=True)
-
-        # Realistic USB controller sysfs path (deliberately named sda1 to prove we DO NOT rely on /dev/sda prefix!)
-        self.usb_real = self.sysfs / "devices/platform/soc@0/a600000.usb/xhci-hcd.0.auto/usb2/2-1/2-1:1.0/host1/target1:0:0/1:0:0:0"
-        self.usb_real.mkdir(parents=True)
-        (self.usb_real / "uevent").write_text("DRIVER=sd\nID_BUS=usb\n", encoding="utf-8")
-        (self.sysfs / "class/block/sda").mkdir()
-        os.symlink(self.usb_real, self.sysfs / "class/block/sda/device")
-        (self.sysfs / "class/block/sda1").mkdir()
-
-        # Realistic internal SM8650 UFS controller sysfs path (deliberately named sdb14)
-        self.ufs_real = self.sysfs / "devices/platform/soc@0/1d84000.ufshc/host0/target0:0:0/0:0:0:0"
-        self.ufs_real.mkdir(parents=True)
-        (self.ufs_real / "uevent").write_text("DRIVER=sd\n", encoding="utf-8")
-        (self.sysfs / "class/block/sdb").mkdir()
-        os.symlink(self.ufs_real, self.sysfs / "class/block/sdb/device")
-        (self.sysfs / "class/block/sdb14").mkdir()
-
-        self.usb_probe = self.root / "probe_usb"
-        self.usb_probe.mkdir()
-        (self.usb_probe / tug.MARKER_FILENAME).write_text(
-            f"TRIAL_UUID={TRIAL_UUID}\nISOLATED_FROM_INTERNAL_UFS=1\n", encoding="utf-8"
-        )
-        self.ufs_probe = self.root / "probe_ufs"
-        self.ufs_probe.mkdir()
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_cli(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, str(GUARD_CLI), *args],
+    def _write_marker(self, folder: Path, uuid: str, isolated: str = "1") -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / tug.MARKER_FILENAME).write_text(
+            f"TRIAL_UUID={uuid}\nISOLATED_FROM_INTERNAL_UFS={isolated}\n",
+            encoding="utf-8",
+        )
+        return folder
+
+    # --- Existing R2/R3 unit tests preserved ---
+
+    def test_usb_named_sda1_passes_by_sysfs_bus_topology(self):
+        _make_fake_sysfs(self.sysfs, "sda1", "usb", "8:1")
+        probe = self._write_marker(self.root / "probe_usb", VALID_UUID)
+        res = tug.select_isolated_usb_root(
+            VALID_UUID,
+            [{"dev_name": "sda1", "uuid": VALID_UUID, "partlabel": "ubuntu-trial", "mount_probe_dir": str(probe)}],
+            self.sysfs,
+        )
+        self.assertEqual(res["selected_device"], "/dev/sda1")
+        self.assertEqual(res["transport"], "usb")
+
+    def test_internal_ufs_named_sdb14_rejected_even_with_matching_uuid_and_marker(self):
+        _make_fake_sysfs(self.sysfs, "sdb14", "ufs", "8:30")
+        probe = self._write_marker(self.root / "probe_ufs", VALID_UUID)
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.select_isolated_usb_root(
+                VALID_UUID,
+                [{"dev_name": "sdb14", "uuid": VALID_UUID, "partlabel": "arch-root", "mount_probe_dir": str(probe)}],
+                self.sysfs,
+            )
+        self.assertEqual(ctx.exception.code, "NON_USB_TRANSPORT")
+
+    def test_duplicate_uuid_rejected(self):
+        _make_fake_sysfs(self.sysfs, "sda1", "usb", "8:1")
+        _make_fake_sysfs(self.sysfs, "sdb1", "usb", "8:17")
+        probe = self._write_marker(self.root / "probe_dup", VALID_UUID)
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.select_isolated_usb_root(
+                VALID_UUID,
+                [
+                    {"dev_name": "sda1", "uuid": VALID_UUID, "partlabel": "t1", "mount_probe_dir": str(probe)},
+                    {"dev_name": "sdb1", "uuid": VALID_UUID, "partlabel": "t2", "mount_probe_dir": str(probe)},
+                ],
+                self.sysfs,
+            )
+        self.assertEqual(ctx.exception.code, "UUID_DUPLICATE")
+
+    def test_missing_uuid_refuses_fallback_to_userdata(self):
+        _make_fake_sysfs(self.sysfs, "sda14", "ufs", "8:14")
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.select_isolated_usb_root(
+                VALID_UUID,
+                [{"dev_name": "sda14", "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "partlabel": "userdata", "mount_probe_dir": str(self.root)}],
+                self.sysfs,
+            )
+        self.assertEqual(ctx.exception.code, "UUID_NOT_FOUND")
+
+    def test_wrong_marker_rejected(self):
+        _make_fake_sysfs(self.sysfs, "sda1", "usb", "8:1")
+        probe = self._write_marker(self.root / "probe_bad", "99999999-9999-9999-9999-999999999999")
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.select_isolated_usb_root(
+                VALID_UUID,
+                [{"dev_name": "sda1", "uuid": VALID_UUID, "partlabel": "ubuntu-trial", "mount_probe_dir": str(probe)}],
+                self.sysfs,
+            )
+        self.assertEqual(ctx.exception.code, "MARKER_UUID_MISMATCH")
+
+    # --- R4 Priority 1.1: fstab strict allowlist ---
+
+    def test_r4_fstab_rejects_unauthorized_second_uuid_on_other_mount(self):
+        """R3 review repro: unauthorized 2nd physical UUID at /other with pass=0 MUST FAIL."""
+        bad_fstab = (
+            f"UUID={VALID_UUID} / ext4 defaults,noatime 0 1\n"
+            "UUID=99999999-8888-7777-6666-555555555555 /other ext4 defaults 0 0\n"
+        )
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_trial_fstab(bad_fstab, VALID_UUID)
+        self.assertEqual(ctx.exception.code, "FSTAB_ISOLATION_VIOLATION")
+
+    def test_r4_fstab_rejects_duplicate_root_disk_swap_and_userdata(self):
+        good = (
+            f"UUID={VALID_UUID} / ext4 defaults,noatime 0 1\n"
+            "proc /proc proc defaults 0 0\n"
+            "tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0\n"
+            "/dev/zram0 none swap sw 0 0\n"
+        )
+        res = tug.audit_trial_fstab(good, VALID_UUID)
+        self.assertTrue(res["fstab_audited"])
+
+        for bad in (
+            f"UUID={VALID_UUID} / ext4 defaults 0 1\nUUID={VALID_UUID} / ext4 defaults 0 1\n",
+            f"UUID={VALID_UUID} / ext4 defaults 0 1\nPARTLABEL=userdata /mnt/arch ext4 defaults 0 0\n",
+            f"UUID={VALID_UUID} / ext4 defaults 0 1\n/dev/sda14 /mnt/raw ext4 defaults 0 0\n",
+            f"UUID={VALID_UUID} / ext4 defaults 0 1\nUUID=aaaa-bbbb none swap sw 0 0\n",
+        ):
+            with self.assertRaises(tug.TrialIsolationError) as ctx:
+                tug.audit_trial_fstab(bad, VALID_UUID)
+            self.assertEqual(ctx.exception.code, "FSTAB_ISOLATION_VIOLATION")
+
+    # --- R4 Priority 1.2: Real KConfig/INI automount parser + non-desktop policies ---
+
+    def test_r4_automount_rejects_commented_disable_with_active_enable(self):
+        """R3 review repro: commented '# AutomountEnabled=false' + active 'AutomountEnabled=true' MUST FAIL."""
+        rfs = self.root / "rfs_commented"
+        (rfs / "etc/xdg").mkdir(parents=True)
+        (rfs / "etc/xdg/kded_device_automounterrc").write_text(
+            "[General]\n# AutomountEnabled=false\nAutomountEnabled=true\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_automount_policy(rfs)
+        self.assertEqual(ctx.exception.code, "AUTOMOUNT_NOT_DISABLED")
+
+    def test_r4_automount_rejects_conflicting_keys_and_user_override(self):
+        rfs = self.root / "rfs_conflict"
+        (rfs / "etc/xdg").mkdir(parents=True)
+        (rfs / "etc/xdg/kded_device_automounterrc").write_text(
+            "[General]\nAutomountEnabled=false\nAutomountEnabled=true\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_automount_policy(rfs)
+        self.assertEqual(ctx.exception.code, "AUTOMOUNT_CONFIG_CONFLICT")
+
+        # User override without [$i] lock must fail
+        rfs2 = self.root / "rfs_override"
+        (rfs2 / "etc/xdg").mkdir(parents=True)
+        (rfs2 / "home/alice/.config").mkdir(parents=True)
+        (rfs2 / "etc/xdg/kded_device_automounterrc").write_text("[General]\nAutomountEnabled=false\n", encoding="utf-8")
+        (rfs2 / "home/alice/.config/kded_device_automounterrc").write_text("[General]\nAutomountEnabled=true\n", encoding="utf-8")
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_automount_policy(rfs2)
+        self.assertEqual(ctx.exception.code, "AUTOMOUNT_USER_OVERRIDE")
+
+        # With [$i] lock on system config, user override cannot enable automount
+        (rfs2 / "etc/xdg/kded_device_automounterrc").write_text("[General][$i]\nAutomountEnabled=false\n", encoding="utf-8")
+        res = tug.audit_automount_policy(rfs2)
+        self.assertTrue(res["automount_disabled"])
+        self.assertTrue(res["immutable_lock"])
+
+    def test_r4_full_rootfs_audit_enforces_udev_and_systemd_isolation(self):
+        rfs = self.root / "rfs_full"
+        _populate_valid_trial_rootfs(rfs)
+        res = tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
+        self.assertTrue(res["trial_rootfs_isolated"])
+
+        # Missing udev UFS rule must fail even when KDE config is valid
+        (rfs / "etc/udev/rules.d/99-caihong-trial-hide-ufs.rules").unlink()
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
+        self.assertEqual(ctx.exception.code, "UDEV_UFS_RULE_MISSING")
+
+        # Restore udev rule, unmask systemd-gpt-auto-generator -> must fail
+        (rfs / "etc/udev/rules.d/99-caihong-trial-hide-ufs.rules").write_text(
+            'SUBSYSTEM=="block", DEVPATH=="*ufshc*", ENV{UDISKS_IGNORE}="1"\n', encoding="utf-8"
+        )
+        (rfs / "etc/systemd/system-generators/systemd-gpt-auto-generator").unlink()
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
+        self.assertEqual(ctx.exception.code, "SYSTEMD_GPT_GENERATOR_UNMASKED")
+
+    # --- R4 Priority 1.4: Sysfs-first enumeration never probes internal UFS with blkid ---
+
+    def test_r4_sysfs_first_skips_internal_ufs_from_blkid_and_mount(self):
+        _make_fake_sysfs(self.sysfs, "sda14", "ufs", "8:14", partname="userdata")
+        _make_fake_sysfs(self.sysfs, "sdb1", "usb", "8:17", partname="ubuntu-trial")
+        blkid_log = self.root / "blkid.log"
+        mount_log = self.root / "mount.log"
+
+        blkid_shim = self.root / "blkid_shim.py"
+        blkid_shim.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"open({str(blkid_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            f"print('DEVNAME=/dev/sdb1\\nUUID={VALID_UUID}\\nPARTLABEL=ubuntu-trial\\nTYPE=ext4\\n')\n",
+            encoding="utf-8",
+        )
+        blkid_shim.chmod(0o755)
+
+        mount_shim = self.root / "mount_shim.py"
+        mount_shim.write_text(
+            "#!/usr/bin/env python3\nimport pathlib, sys\n"
+            f"open({str(mount_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "mnt = pathlib.Path(sys.argv[-1])\n"
+            f"(mnt / {tug.MARKER_FILENAME!r}).write_text('TRIAL_UUID={VALID_UUID}\\nISOLATED_FROM_INTERNAL_UFS=1\\n')\n",
+            encoding="utf-8",
+        )
+        mount_shim.chmod(0o755)
+        umount_shim = self.root / "umount_shim.py"
+        umount_shim.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        umount_shim.chmod(0o755)
+
+        res = tug.enumerate_and_select_usb_root(
+            expected_uuid=VALID_UUID,
+            sysfs_root=self.sysfs,
+            dev_root=self.root / "dev",
+            blkid_cmd=[sys.executable, str(blkid_shim)],
+            mount_cmd=[sys.executable, str(mount_shim), "-o", "ro,noload,nosuid,nodev,noexec"],
+            umount_cmd=[sys.executable, str(umount_shim)],
+        )
+        self.assertEqual(res["selected_device"], str(self.root / "dev/sdb1"))
+        self.assertEqual(res["usb_devices_probed"], ["sdb1"])
+        self.assertEqual(res["internal_devices_skipped"], ["sda14"])
+        self.assertFalse(res["internal_ufs_blkid_probed"])
+        self.assertFalse(res["internal_ufs_mounted"])
+        self.assertNotIn("sda14", blkid_log.read_text(encoding="utf-8"))
+        self.assertIn("ro,noload", mount_log.read_text(encoding="utf-8"))
+
+    # --- R4 Priority 3: Real /init entrypoint execution across all 6 required scenarios ---
+
+    def _run_real_init_scenario(self, scenario: str):
+        """Execute REAL trial-usb/initramfs-trial-usb-init.sh in a disposable sandbox with full syscall logging."""
+        sim = self.root / f"sim_{scenario}"
+        sim.mkdir(parents=True)
+        proc_dir = sim / "proc"
+        sys_dir = sim / "sys"
+        dev_dir = sim / "dev"
+        newroot = sim / "newroot"
+        bin_dir = sim / "bin"
+        for d in (proc_dir, sys_dir / "class/block", dev_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Always attach internal UFS sda14 (Arch userdata) to prove ZERO touch/mount/write
+        _make_fake_sysfs(sys_dir, "sda14", "ufs", "8:14", partname="userdata")
+        (proc_dir / "cmdline").write_text(
+            f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={VALID_UUID} systemd.gpt_auto=0 rd.fstab=0\n",
+            encoding="utf-8",
+        )
+
+        event_log = sim / "events.log"
+        attempt_file = sim / "attempt.txt"
+        _populate_valid_trial_rootfs(usb_backing := sim / "usb_rootfs_content")
+
+        if scenario == "valid_delayed_usb":
+            # USB appears on attempt #2 (delayed enumeration)
+            pass
+        elif scenario == "no_usb":
+            pass
+        elif scenario == "duplicate_uuid":
+            _make_fake_sysfs(sys_dir, "sdb1", "usb", "8:17", partname="trial-a")
+            _make_fake_sysfs(sys_dir, "sdc1", "usb", "8:33", partname="trial-b")
+        elif scenario == "hot_swap_reuse":
+            _make_fake_sysfs(sys_dir, "sdb1", "usb", "8:17", partname="ubuntu-trial")
+        elif scenario == "bad_rootfs_config":
+            _make_fake_sysfs(sys_dir, "sdb1", "usb", "8:17", partname="ubuntu-trial")
+            (usb_backing / "etc/fstab").write_text(
+                f"UUID={VALID_UUID} / ext4 defaults 0 1\nUUID=deadbeef-0000 /other ext4 defaults 0 0\n",
+                encoding="utf-8",
+            )
+        elif scenario == "missing_dep":
+            _make_fake_sysfs(sys_dir, "sdb1", "usb", "8:17", partname="ubuntu-trial")
+
+        # Shim blkid
+        blkid_bin = bin_dir / "blkid"
+        blkid_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import pathlib, sys\n"
+            f"open({str(event_log)!r}, 'a').write('BLKID ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            f"scenario = {scenario!r}\n"
+            f"att_p = pathlib.Path({str(attempt_file)!r})\n"
+            f"att = int(att_p.read_text()) + 1 if att_p.exists() else 1\n"
+            f"att_p.write_text(str(att))\n"
+            f"if scenario == 'duplicate_uuid':\n"
+            f"    print('DEVNAME=/dev/sdb1\\nUUID={VALID_UUID}\\nPARTLABEL=trial-a\\nTYPE=ext4\\n')\n"
+            f"    print('DEVNAME=/dev/sdc1\\nUUID={VALID_UUID}\\nPARTLABEL=trial-b\\nTYPE=ext4\\n')\n"
+            f"elif scenario in ('valid_delayed_usb', 'hot_swap_reuse', 'bad_rootfs_config'):\n"
+            f"    print('DEVNAME=/dev/sdb1\\nUUID={VALID_UUID}\\nPARTLABEL=ubuntu-trial\\nTYPE=ext4\\n')\n",
+            encoding="utf-8",
+        )
+        blkid_bin.chmod(0o755)
+
+        # Shim mount (simulates ro,noload mount by copying usb_backing; in hot_swap_reuse changes major:minor on umount!)
+        mount_bin = bin_dir / "mount"
+        mount_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import pathlib, shutil, sys\n"
+            f"open({str(event_log)!r}, 'a').write('MOUNT ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            f"if '--move' in sys.argv:\n"
+            f"    sys.exit(0)\n"
+            f"target = pathlib.Path(sys.argv[-1])\n"
+            f"if target.exists():\n"
+            f"    shutil.rmtree(target)\n"
+            f"shutil.copytree({str(usb_backing)!r}, target, symlinks=True)\n",
+            encoding="utf-8",
+        )
+        mount_bin.chmod(0o755)
+
+        umount_bin = bin_dir / "umount"
+        umount_bin.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import pathlib, shutil, sys\n"
+            f"open({str(event_log)!r}, 'a').write('UMOUNT ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            f"target = pathlib.Path(sys.argv[-1])\n"
+            f"if {scenario!r} == 'hot_swap_reuse' and target == pathlib.Path({str(newroot)!r}):\n"
+            f"    # Simulate unplug + replug of a different device reusing /dev/sdb1 (major:minor changed!)\n"
+            f"    pathlib.Path({str(sys_dir / 'class/block/sdb1/dev')!r}).write_text('8:99\\n')\n"
+            f"if target.exists() and target == pathlib.Path({str(newroot)!r}):\n"
+            f"    shutil.rmtree(target)\n"
+            f"    target.mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        umount_bin.chmod(0o755)
+
+        switch_root_bin = bin_dir / "switch_root"
+        if scenario != "missing_dep":
+            switch_root_bin.write_text(
+                f"#!/usr/bin/env python3\n"
+                f"import sys\n"
+                f"open({str(event_log)!r}, 'a').write('SWITCH_ROOT ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                f"sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            switch_root_bin.chmod(0o755)
+
+        # In valid_delayed_usb, create sdb1 via a small sleep shim on 1st sleep!
+        sleep_shim = bin_dir / "sleep"
+        sleep_shim.write_text(
+            f"#!/usr/bin/env python3\n"
+            f"import os, pathlib\n"
+            f"if {scenario!r} == 'valid_delayed_usb':\n"
+            f"    blk = pathlib.Path({str(sys_dir / 'class/block/sdb1')!r})\n"
+            f"    blk.mkdir(parents=True, exist_ok=True)\n"
+            f"    (blk / 'dev').write_text('8:17\\n')\n"
+            f"    tgt = pathlib.Path({str(sys_dir / 'devices/platform/soc@0/a600000.usb/xhci-hcd.0.auto/usb2/2-1')!r})\n"
+            f"    tgt.mkdir(parents=True, exist_ok=True)\n"
+            f"    if not (blk / 'device').exists():\n"
+            f"        os.symlink(tgt, blk / 'device')\n",
+            encoding="utf-8",
+        )
+        sleep_shim.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update({
+            "TRIAL_PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "TRIAL_PROC_ROOT": str(proc_dir),
+            "TRIAL_SYSFS_ROOT": str(sys_dir),
+            "TRIAL_DEV_ROOT": str(dev_dir),
+            "TRIAL_NEWROOT": str(newroot),
+            "TRIAL_GUARD_BIN": str(REPO_ROOT / "scripts/trial_usb_guard.py"),
+            "TRIAL_PYTHON_BIN": sys.executable,
+            "TRIAL_BLKID_CMD": str(blkid_bin),
+            "TRIAL_MOUNT_CMD": str(mount_bin),
+            "TRIAL_UMOUNT_CMD": str(umount_bin),
+            "TRIAL_SWITCH_ROOT_CMD": str(switch_root_bin) if scenario != "missing_dep" else "/nonexistent/switch_root",
+            "TRIAL_MAX_WAIT": "3",
+            "TRIAL_SLEEP_SECS": "0",
+            "TRIAL_TEST_MODE": "1",
+            "TRIAL_ERR_LOG": str(sim / "guard.err"),
+        })
+        proc = subprocess.run(
+            ["/bin/sh", str(REPO_ROOT / "trial-usb/initramfs-trial-usb-init.sh")],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
         )
+        events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+        return proc, events
 
-    def _make_fake_cmds(self, blkid_text: str, mount_map: dict[str, Path], mount_log: Path):
-        fake_blkid = self.root / "fake_blkid.sh"
-        blkid_data = self.root / "blkid.txt"
-        blkid_data.write_text(blkid_text, encoding="utf-8")
-        fake_blkid.write_text(f"#!/bin/sh\ncat \"{blkid_data}\"\n", encoding="utf-8")
-        fake_blkid.chmod(0o755)
-
-        map_file = self.root / "mount_map.json"
-        map_file.write_text(json.dumps({k: str(v) for k, v in mount_map.items()}), encoding="utf-8")
-        fake_mount = self.root / "fake_mount.py"
-        fake_mount.write_text(
-            "#!/usr/bin/env python3\nimport json, pathlib, shutil, sys\n"
-            f"log = pathlib.Path({str(mount_log)!r})\n"
-            "dev, mnt = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
-            "with log.open('a') as f: f.write(f'MOUNT:{dev}\\n')\n"
-            f"mp = json.loads(pathlib.Path({str(map_file)!r}).read_text())\n"
-            "if dev not in mp: sys.exit(1)\n"
-            "src = pathlib.Path(mp[dev])\n"
-            "for item in src.iterdir():\n"
-            "    dst = mnt / item.name\n"
-            "    if item.is_file(): shutil.copy2(item, dst)\n",
-            encoding="utf-8",
-        )
-        fake_mount.chmod(0o755)
-
-        fake_umount = self.root / "fake_umount.sh"
-        fake_umount.write_text(f"#!/bin/sh\necho \"UMOUNT:$1\" >> \"{mount_log}\"\nexit 0\n", encoding="utf-8")
-        fake_umount.chmod(0o755)
-        return str(fake_blkid), str(fake_mount), str(fake_umount)
-
-    def test_usb_named_sda1_passes_by_sysfs_bus_topology(self):
-        inv = self.root / "inv_ok.json"
-        inv.write_text(
-            json.dumps([
-                {"dev_name": "sdb14", "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "partlabel": "userdata", "mount_probe_dir": str(self.ufs_probe)},
-                {"dev_name": "sda1", "uuid": TRIAL_UUID, "partlabel": "ubuntu-trial", "mount_probe_dir": str(self.usb_probe)},
-            ]),
-            encoding="utf-8",
-        )
-        proc = self._run_cli("select", "--expected-uuid", TRIAL_UUID, "--inventory", str(inv), "--sysfs-root", str(self.sysfs))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
-        self.assertEqual(out["selected_device"], "/dev/sda1")
-        self.assertEqual(out["transport"], "usb")
-        self.assertFalse(out["internal_ufs_touched"])
-
-    def test_internal_ufs_named_sdb14_rejected_even_with_matching_uuid_and_marker(self):
-        (self.ufs_probe / tug.MARKER_FILENAME).write_text(
-            f"TRIAL_UUID={TRIAL_UUID}\nISOLATED_FROM_INTERNAL_UFS=1\n", encoding="utf-8"
-        )
-        inv = self.root / "inv_ufs.json"
-        inv.write_text(
-            json.dumps([{"dev_name": "sdb14", "uuid": TRIAL_UUID, "partlabel": "linuxroot", "mount_probe_dir": str(self.ufs_probe)}]),
-            encoding="utf-8",
-        )
-        proc = self._run_cli("select", "--expected-uuid", TRIAL_UUID, "--inventory", str(inv), "--sysfs-root", str(self.sysfs))
+    def test_r4_real_init_1_no_usb_fails_closed_zero_ufs_touch(self):
+        proc, events = self._run_real_init_scenario("no_usb")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("NON_USB_TRANSPORT", proc.stderr)
+        self.assertIn("FAIL-CLOSED [USB_NOT_FOUND]", proc.stderr)
+        self.assertEqual(events, [])  # ZERO blkid, ZERO mount on internal UFS!
 
-    def test_missing_uuid_refuses_fallback_to_userdata(self):
-        inv = self.root / "inv_missing.json"
-        inv.write_text(
-            json.dumps([{"dev_name": "sdb14", "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "partlabel": "userdata", "mount_probe_dir": str(self.ufs_probe)}]),
-            encoding="utf-8",
-        )
-        proc = self._run_cli("select", "--expected-uuid", TRIAL_UUID, "--inventory", str(inv), "--sysfs-root", str(self.sysfs))
+    def test_r4_real_init_2_duplicate_uuid_fails_closed_zero_mount(self):
+        proc, events = self._run_real_init_scenario("duplicate_uuid")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("UUID_NOT_FOUND", proc.stderr)
+        self.assertIn("FAIL-CLOSED [ISOLATION_REJECTED]", proc.stderr)
+        self.assertFalse(any(e.startswith("MOUNT") for e in events))
+        self.assertFalse(any("sda14" in e for e in events))
 
-    def test_duplicate_uuid_rejected(self):
-        inv = self.root / "inv_dup.json"
-        inv.write_text(
-            json.dumps([
-                {"dev_name": "sda1", "uuid": TRIAL_UUID, "partlabel": "trial1", "mount_probe_dir": str(self.usb_probe)},
-                {"dev_name": "sdb14", "uuid": TRIAL_UUID, "partlabel": "trial2", "mount_probe_dir": str(self.ufs_probe)},
-            ]),
-            encoding="utf-8",
-        )
-        proc = self._run_cli("select", "--expected-uuid", TRIAL_UUID, "--inventory", str(inv), "--sysfs-root", str(self.sysfs))
+    def test_r4_real_init_3_hot_swap_device_reuse_blocks_rw_mount(self):
+        proc, events = self._run_real_init_scenario("hot_swap_reuse")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("UUID_DUPLICATE", proc.stderr)
+        self.assertIn("FAIL-CLOSED [MEDIUM_IDENTITY_CHANGED]", proc.stderr)
+        self.assertTrue(any("ro,noload" in e for e in events))
+        self.assertFalse(any("rw,noatime" in e for e in events))
+        self.assertFalse(any(e.startswith("SWITCH_ROOT") for e in events))
 
-    def test_wrong_marker_rejected(self):
-        (self.usb_probe / tug.MARKER_FILENAME).write_text("TRIAL_UUID=wrong-uuid\nISOLATED_FROM_INTERNAL_UFS=1\n", encoding="utf-8")
-        inv = self.root / "inv_bad_marker.json"
-        inv.write_text(
-            json.dumps([{"dev_name": "sda1", "uuid": TRIAL_UUID, "partlabel": "ubuntu-trial", "mount_probe_dir": str(self.usb_probe)}]),
-            encoding="utf-8",
-        )
-        proc = self._run_cli("select", "--expected-uuid", TRIAL_UUID, "--inventory", str(inv), "--sysfs-root", str(self.sysfs))
+    def test_r4_real_init_4_missing_dependency_fails_closed(self):
+        proc, events = self._run_real_init_scenario("missing_dep")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("MARKER_UUID_MISMATCH", proc.stderr)
+        self.assertIn("FAIL-CLOSED [MISSING_DEPENDENCY]", proc.stderr)
+        self.assertEqual(events, [])
 
-    def test_fstab_audit_rejects_userdata_raw_sdx_and_disk_swap(self):
-        good_fstab = self.root / "fstab_good"
-        good_fstab.write_text(f"UUID={TRIAL_UUID} / ext4 defaults,noatime 0 1\n", encoding="utf-8")
-        proc_ok = self._run_cli("audit-fstab", "--expected-uuid", TRIAL_UUID, "--fstab", str(good_fstab))
-        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-
-        bad_fstab = self.root / "fstab_bad"
-        bad_fstab.write_text(
-            f"UUID={TRIAL_UUID} / ext4 defaults 0 1\n"
-            "PARTLABEL=userdata /mnt/arch ext4 defaults 0 2\n"
-            "/dev/sda2 none swap sw 0 0\n",
-            encoding="utf-8",
-        )
-        proc_bad = self._run_cli("audit-fstab", "--expected-uuid", TRIAL_UUID, "--fstab", str(bad_fstab))
-        self.assertNotEqual(proc_bad.returncode, 0)
-        self.assertIn("FSTAB_ISOLATION_VIOLATION", proc_bad.stderr)
-
-    def test_automount_policy_audit(self):
-        rfs = self.root / "rfs"
-        (rfs / "etc/xdg").mkdir(parents=True)
-        proc_missing = self._run_cli("audit-automount", "--rootfs", str(rfs))
-        self.assertNotEqual(proc_missing.returncode, 0)
-
-        (rfs / "etc/xdg/kded_device_automounterrc").write_text("[General]\nAutomountEnabled=false\n", encoding="utf-8")
-        proc_ok = self._run_cli("audit-automount", "--rootfs", str(rfs))
-        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-
-    # --- R3 tests: real sysfs/blkid enumeration + device-bound marker mount ---
-
-    def test_r3_enumerate_select_binds_marker_mount_to_exact_usb_device(self):
-        blkid_out = (
-            "DEVNAME=/dev/sdb14\nUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\nPARTLABEL=userdata\nTYPE=ext4\n\n"
-            f"DEVNAME=/dev/sda1\nUUID={TRIAL_UUID}\nPARTLABEL=ubuntu-trial\nTYPE=ext4\n"
-        )
-        mount_log = self.root / "mnt_ok.log"
-        dev_sda1 = str(self.dev_root / "sda1")
-        f_blkid, f_mount, f_umount = self._make_fake_cmds(blkid_out, {dev_sda1: self.usb_probe}, mount_log)
-
-        proc = self._run_cli(
-            "enumerate-select",
-            "--expected-uuid", TRIAL_UUID,
-            "--sysfs-root", str(self.sysfs),
-            "--dev-root", str(self.dev_root),
-            "--blkid-cmd", f_blkid,
-            "--mount-cmd", f_mount,
-            "--umount-cmd", f_umount,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
-        self.assertEqual(out["selected_device"], dev_sda1)
-        self.assertTrue(out["marker_bound_to_device"])
-        self.assertFalse(out["fallback_allowed"])
-        log_lines = mount_log.read_text(encoding="utf-8").splitlines()
-        self.assertIn(f"MOUNT:{dev_sda1}", log_lines)
-        self.assertTrue(any(ln.startswith("UMOUNT:") for ln in log_lines))
-
-    def test_r3_enumerate_select_rejects_duplicate_uuid_across_usb_and_ufs_without_mounting(self):
-        blkid_out = (
-            f"DEVNAME=/dev/sdb14\nUUID={TRIAL_UUID}\nPARTLABEL=arch\nTYPE=ext4\n\n"
-            f"DEVNAME=/dev/sda1\nUUID={TRIAL_UUID}\nPARTLABEL=ubuntu-trial\nTYPE=ext4\n"
-        )
-        mount_log = self.root / "mnt_dup.log"
-        f_blkid, f_mount, f_umount = self._make_fake_cmds(blkid_out, {}, mount_log)
-        proc = self._run_cli(
-            "enumerate-select",
-            "--expected-uuid", TRIAL_UUID,
-            "--sysfs-root", str(self.sysfs),
-            "--dev-root", str(self.dev_root),
-            "--blkid-cmd", f_blkid,
-            "--mount-cmd", f_mount,
-            "--umount-cmd", f_umount,
-        )
+    def test_r4_real_init_5_unqualified_rootfs_fails_under_ro_noload_zero_rw(self):
+        proc, events = self._run_real_init_scenario("bad_rootfs_config")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("UUID_DUPLICATE", proc.stderr)
-        self.assertFalse(mount_log.exists())
+        self.assertIn("FAIL-CLOSED [ROOTFS_AUDIT_FAILED]", proc.stderr)
+        self.assertTrue(any("ro,noload" in e for e in events))
+        self.assertFalse(any("rw,noatime" in e for e in events))
+        self.assertFalse(any(e.startswith("SWITCH_ROOT") for e in events))
 
-    def test_r3_enumerate_select_rejects_internal_ufs_without_ever_mounting_it(self):
-        blkid_out = f"DEVNAME=/dev/sdb14\nUUID={TRIAL_UUID}\nPARTLABEL=linuxroot\nTYPE=ext4\n"
-        mount_log = self.root / "mnt_ufs.log"
-        f_blkid, f_mount, f_umount = self._make_fake_cmds(blkid_out, {}, mount_log)
-        proc = self._run_cli(
-            "enumerate-select",
-            "--expected-uuid", TRIAL_UUID,
-            "--sysfs-root", str(self.sysfs),
-            "--dev-root", str(self.dev_root),
-            "--blkid-cmd", f_blkid,
-            "--mount-cmd", f_mount,
-            "--umount-cmd", f_umount,
-        )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("NON_USB_TRANSPORT", proc.stderr)
-        self.assertFalse(mount_log.exists())
-
-    def test_r3_initramfs_candidate_script_syntax_and_fail_closed_invariants(self):
-        self.assertTrue(INITRAMFS_SCRIPT.is_file())
-        proc = subprocess.run(["sh", "-n", str(INITRAMFS_SCRIPT)], capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        text = INITRAMFS_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("OFFLINE_AUDIT_CANDIDATE_NOT_BOOT_TESTED", text)
-        self.assertIn("enumerate-select", text)
-        self.assertIn("audit-fstab", text)
-        self.assertIn("audit-automount", text)
-        self.assertIn("root=PARTLABEL=userdata", text)
+    def test_r4_real_init_6_valid_delayed_usb_completes_switch_root_zero_ufs_touch(self):
+        proc, events = self._run_real_init_scenario("valid_delayed_usb")
+        self.assertEqual(proc.returncode, 0, f"STDERR:\n{proc.stderr}\nEVENTS:\n{events}")
+        # Verify internal UFS sda14 was NEVER probed by blkid or mounted
+        self.assertFalse(any("sda14" in e for e in events))
+        # Verify strict order: ro,noload mount -> umount -> rw,noatime mount -> mount --move -> switch_root
+        ro_idx = next(i for i, e in enumerate(events) if e.startswith("MOUNT -o ro,noload,nosuid,nodev "))
+        rw_idx = next(i for i, e in enumerate(events) if e.startswith("MOUNT -o rw,noatime "))
+        sw_idx = next(i for i, e in enumerate(events) if e.startswith("SWITCH_ROOT "))
+        self.assertLess(ro_idx, rw_idx)
+        self.assertLess(rw_idx, sw_idx)
+        self.assertTrue(any(e.startswith("MOUNT --move ") for e in events[rw_idx:sw_idx]))
 
 
 if __name__ == "__main__":

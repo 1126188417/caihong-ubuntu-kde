@@ -106,10 +106,18 @@ cp scripts/local-firmware-import.sh "$OUT_DIR/local-firmware-import.sh"
 cp scripts/firmware_tool.py "$OUT_DIR/firmware_tool.py"
 cp scripts/verify.sh "$OUT_DIR/verify.sh"
 cp scripts/verify_bundle.py "$OUT_DIR/verify_bundle.py"
+cp docs/FIRMWARE-PROVENANCE.md "$OUT_DIR/FIRMWARE-PROVENANCE.md"
 cp scripts/trial-usb-select.sh "$OUT_DIR/trial-usb-select.sh"
 cp scripts/trial_usb_guard.py "$OUT_DIR/trial_usb_guard.py"
+cp scripts/verify_trial_candidate.py "$OUT_DIR/verify_trial_candidate.py"
 mkdir -p "$OUT_DIR/trial-usb"
 cp trial-usb/initramfs-trial-usb-init.sh "$OUT_DIR/trial-usb/initramfs-trial-usb-init.sh"
+if [[ -d trial-usb/policy ]]; then
+  cp -r trial-usb/policy "$OUT_DIR/trial-usb/policy"
+fi
+echo "[pack] Building standalone offline-verifiable USB trial initramfs & boot candidate..."
+chmod +x scripts/build-trial-initramfs.sh
+./scripts/build-trial-initramfs.sh   --kernel-candidate "$KCAND"   --rootfs-tar "$ROOTFS_DIR/rootfs-base.tar.zst"   --mkbootimg-dir "$WORK_DIR/mkbootimg"   --out "$OUT_DIR/trial-usb"
 mkdir -p "$OUT_DIR/tools/mkbootimg"
 cp "$WORK_DIR/mkbootimg/mkbootimg.py" "$WORK_DIR/mkbootimg/unpack_bootimg.py" "$OUT_DIR/tools/mkbootimg/"
 if [[ -d "$WORK_DIR/mkbootimg/gki" ]]; then
@@ -152,6 +160,9 @@ PYEOF
   cd "$OUT_DIR"
   sha256sum \
     INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img \
+    trial-usb/boot-trial-usb-v2.img \
+    trial-usb/initramfs-trial-usb.cpio.zst \
+    trial-usb/trial-initramfs-manifest.json \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
     manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json > SHA256SUMS
 )

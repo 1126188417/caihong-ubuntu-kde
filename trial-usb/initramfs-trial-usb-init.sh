@@ -1,38 +1,91 @@
 #!/bin/sh
 # ==============================================================================
-# Caihong External USB Trial Initramfs Entrypoint
-# STATUS: OFFLINE_AUDIT_CANDIDATE_NOT_BOOT_TESTED
+# Caihong External USB Trial Initramfs Entrypoint (/init)
+# STATUS: OFFLINE_BOOT_CANDIDATE_NOT_HARDWARE_TESTED
 #
 # Strictly separate from INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img.
 # Guarantees fail-closed isolation from internal UFS / Arch Linux (userdata):
-#   1. Refuses to boot if /proc/cmdline contains root=PARTLABEL=userdata.
-#   2. Requires explicit caihong.trial_uuid=<UUID> kernel parameter.
-#   3. Enumerates /sys/class/block & blkid via trial_usb_guard.py enumerate-select,
-#      enforcing USB bus topology, unique UUID, and marker bound to the exact /dev node.
-#   4. Audits trial /etc/fstab and KDE automount policy BEFORE switch_root.
-#   5. NEVER falls back to internal UFS or PARTLABEL=userdata on any error.
+#   1. Checks all required runtime dependencies upfront (fail-closed if missing).
+#   2. Refuses to boot if /proc/cmdline contains root=PARTLABEL=userdata.
+#   3. Requires explicit caihong.trial_uuid=<UUID> kernel parameter.
+#   4. Uses sysfs-first USB bus filtering (zero blkid reads on internal UFS),
+#      handles delayed USB enumeration, and rejects duplicate UUID / non-USB.
+#   5. Mounts verified USB root strictly READ-ONLY with ext4 `ro,noload` FIRST
+#      (zero journal replay writes) and audits fstab, KDE automount, udev/udisks
+#      UFS-hide rule, systemd GPT auto-generator mask, and /sbin/init.
+#   6. Unmounts `ro,noload`, re-verifies exact medium identity (major:minor,
+#      sysfs USB path, and UUID) to catch hot-swap or device-name reuse, then
+#      mounts `rw,noatime` ONLY on that exact verified USB device.
+#   7. Migrates /proc, /sys, /dev into /newroot and executes switch_root.
+#   8. On ANY failure: NEVER falls back to internal UFS / PARTLABEL=userdata,
+#      and NEVER drops to an unsupervised writable rescue shell.
 # ==============================================================================
 set -eu
 
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
-GUARD_BIN="/usr/local/sbin/trial_usb_guard.py"
+export PATH="${TRIAL_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}"
+PROC_ROOT="${TRIAL_PROC_ROOT:-/proc}"
+SYSFS_ROOT="${TRIAL_SYSFS_ROOT:-/sys}"
+DEV_ROOT="${TRIAL_DEV_ROOT:-/dev}"
+NEWROOT="${TRIAL_NEWROOT:-/newroot}"
+GUARD_BIN="${TRIAL_GUARD_BIN:-/usr/local/sbin/trial_usb_guard.py}"
+PYTHON_BIN="${TRIAL_PYTHON_BIN:-python3}"
+BLKID_CMD="${TRIAL_BLKID_CMD:-blkid}"
+MOUNT_CMD="${TRIAL_MOUNT_CMD:-mount}"
+UMOUNT_CMD="${TRIAL_UMOUNT_CMD:-umount}"
+SWITCH_ROOT_CMD="${TRIAL_SWITCH_ROOT_CMD:-switch_root}"
+MAX_WAIT="${TRIAL_MAX_WAIT:-15}"
+SLEEP_SECS="${TRIAL_SLEEP_SECS:-1}"
+TEST_MODE="${TRIAL_TEST_MODE:-0}"
+ERR_LOG="${TRIAL_ERR_LOG:-/tmp/trial-guard.err}"
+
+MOUNTED_NEWROOT=0
 
 fail_closed() {
-  echo "[caihong-trial-init] FAIL-CLOSED: $1" >&2
-  echo "[caihong-trial-init] Refusing fallback to internal UFS / PARTLABEL=userdata." >&2
-  exec /bin/sh
+  CODE="$1"
+  MSG="$2"
+  echo "[caihong-trial-init] FAIL-CLOSED [$CODE]: $MSG" >&2
+  echo "[caihong-trial-init] Refusing fallback to internal UFS / PARTLABEL=userdata and refusing writable rescue shell." >&2
+  if [ "$MOUNTED_NEWROOT" -eq 1 ]; then
+    $UMOUNT_CMD "$NEWROOT" 2>/dev/null || true
+    MOUNTED_NEWROOT=0
+  fi
+  if [ "$TEST_MODE" = "1" ]; then
+    exit 1
+  fi
+  # PID 1 fail-closed halt without spawning an unsupervised writable shell
+  if command -v poweroff >/dev/null 2>&1; then
+    poweroff -f 2>/dev/null || true
+  fi
+  while :; do
+    sleep 60
+  done
 }
 
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+# Step 0: Mount virtual API filesystems in real initramfs mode
+if [ "$TEST_MODE" != "1" ]; then
+  mkdir -p "$PROC_ROOT" "$SYSFS_ROOT" "$DEV_ROOT" /tmp /run
+  $MOUNT_CMD -t proc proc "$PROC_ROOT" 2>/dev/null || true
+  $MOUNT_CMD -t sysfs sysfs "$SYSFS_ROOT" 2>/dev/null || true
+  $MOUNT_CMD -t devtmpfs devtmpfs "$DEV_ROOT" 2>/dev/null || true
+fi
 
-CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+# Step 1: Verify required runtime dependencies exist
+for req_cmd in "$PYTHON_BIN" "$BLKID_CMD" "$MOUNT_CMD" "$UMOUNT_CMD" "$SWITCH_ROOT_CMD"; do
+  BIN_NAME="$(printf '%s' "$req_cmd" | awk '{print $1}')"
+  if ! command -v "$BIN_NAME" >/dev/null 2>&1 && [ ! -x "$BIN_NAME" ]; then
+    fail_closed "MISSING_DEPENDENCY" "Required runtime command not found or not executable: $BIN_NAME"
+  fi
+done
 
-# Hard safety gate: trial initramfs MUST reject any userdata root parameter
+if [ ! -f "$GUARD_BIN" ]; then
+  fail_closed "MISSING_GUARD" "Missing trial isolation guard at $GUARD_BIN"
+fi
+
+# Step 2: Inspect /proc/cmdline (hard reject userdata; require caihong.trial_uuid)
+CMDLINE="$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)"
 case " $CMDLINE " in
   *" root=PARTLABEL=userdata "*|*" PARTLABEL=userdata "*)
-    fail_closed "Forbidden userdata reference detected in /proc/cmdline"
+    fail_closed "FORBIDDEN_USERDATA_CMDLINE" "Forbidden userdata reference detected in cmdline"
     ;;
 esac
 
@@ -46,41 +99,82 @@ for tok in $CMDLINE; do
 done
 
 if [ -z "$TRIAL_UUID" ]; then
-  fail_closed "Missing required caihong.trial_uuid=<UUID> kernel parameter"
+  fail_closed "MISSING_TRIAL_UUID" "Missing required caihong.trial_uuid=<UUID> kernel parameter"
 fi
 
-if [ ! -f "$GUARD_BIN" ]; then
-  fail_closed "Missing trial isolation guard at $GUARD_BIN"
-fi
-
+# Step 3: Sysfs-first USB enumeration + ro,noload marker probe (with bounded retry for delayed USB)
 SELECTED_DEV=""
+DEV_NAME=""
+DEV_MAJOR_MINOR=""
+RESOLVED_SYSFS=""
 ATTEMPT=0
-MAX_WAIT=15
+
 while [ "$ATTEMPT" -lt "$MAX_WAIT" ]; do
   ATTEMPT=$((ATTEMPT + 1))
-  if OUT_JSON="$(python3 "$GUARD_BIN" enumerate-select --expected-uuid "$TRIAL_UUID" 2>/tmp/trial-guard.err)"; then
-    SELECTED_DEV="$(printf '%s' "$OUT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["selected_device"])')"
+  if OUT_JSON="$("$PYTHON_BIN" "$GUARD_BIN" enumerate-select \
+      --expected-uuid "$TRIAL_UUID" \
+      --sysfs-root "$SYSFS_ROOT" \
+      --dev-root "$DEV_ROOT" \
+      --blkid-cmd "$BLKID_CMD -o export" \
+      --mount-cmd "$MOUNT_CMD -o ro,noload,nosuid,nodev,noexec" \
+      --umount-cmd "$UMOUNT_CMD" 2>"$ERR_LOG")"; then
+    SELECTED_DEV="$(printf '%s' "$OUT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["selected_device"])')"
+    DEV_NAME="$(printf '%s' "$OUT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["dev_name"])')"
+    DEV_MAJOR_MINOR="$(printf '%s' "$OUT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["dev_major_minor"])')"
+    RESOLVED_SYSFS="$(printf '%s' "$OUT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["resolved_sysfs_path"])')"
     break
   fi
-  # Duplicate UUID or internal UFS collision must fail immediately without retrying
-  if grep -Eq "UUID_DUPLICATE|INTERNAL_USERDATA_FORBIDDEN|NON_USB_TRANSPORT|MARKER_" /tmp/trial-guard.err 2>/dev/null; then
-    fail_closed "$(cat /tmp/trial-guard.err)"
+  if grep -Eq "UUID_DUPLICATE|INTERNAL_USERDATA_FORBIDDEN|MARKER_" "$ERR_LOG" 2>/dev/null; then
+    fail_closed "ISOLATION_REJECTED" "$(cat "$ERR_LOG")"
   fi
-  sleep 1
+  if [ "$ATTEMPT" -lt "$MAX_WAIT" ]; then
+    sleep "$SLEEP_SECS"
+  fi
 done
 
 if [ -z "$SELECTED_DEV" ]; then
-  fail_closed "Timed out waiting for verified USB trial root UUID=$TRIAL_UUID: $(cat /tmp/trial-guard.err 2>/dev/null || true)"
+  fail_closed "USB_NOT_FOUND" "Timed out waiting for verified USB trial root UUID=$TRIAL_UUID: $(cat "$ERR_LOG" 2>/dev/null || true)"
 fi
 
-mkdir -p /newroot
-mount -o rw,noatime "$SELECTED_DEV" /newroot || fail_closed "Failed to mount verified USB root $SELECTED_DEV"
+# Step 4: Mount verified USB root strictly READ-ONLY with ext4 noload FIRST (zero journal replay writes)
+mkdir -p "$NEWROOT"
+$MOUNT_CMD -o ro,noload,nosuid,nodev "$SELECTED_DEV" "$NEWROOT" \
+  || fail_closed "RO_MOUNT_FAILED" "Failed to mount $SELECTED_DEV read-only (noload)"
+MOUNTED_NEWROOT=1
 
-# Audit trial rootfs fstab & KDE automount policy before switching root
-python3 "$GUARD_BIN" audit-fstab --expected-uuid "$TRIAL_UUID" --fstab /newroot/etc/fstab \
-  || { umount /newroot 2>/dev/null || true; fail_closed "Trial /etc/fstab failed isolation audit"; }
+# Step 5: Audit full trial rootfs isolation policies WHILE STRICTLY READ-ONLY
+if ! "$PYTHON_BIN" "$GUARD_BIN" audit-rootfs --expected-uuid "$TRIAL_UUID" --rootfs "$NEWROOT" 2>"$ERR_LOG"; then
+  fail_closed "ROOTFS_AUDIT_FAILED" "$(cat "$ERR_LOG" 2>/dev/null || echo 'Trial rootfs failed isolation audit')"
+fi
 
-python3 "$GUARD_BIN" audit-automount --rootfs /newroot \
-  || { umount /newroot 2>/dev/null || true; fail_closed "Trial automount policy failed isolation audit"; }
+if [ ! -x "$NEWROOT/sbin/init" ]; then
+  fail_closed "MISSING_SBIN_INIT" "Verified USB rootfs missing executable $NEWROOT/sbin/init"
+fi
 
-exec switch_root /newroot /sbin/init
+# Step 6: Unmount ro,noload (ext4 cannot remount rw directly from noload), then re-verify exact medium identity
+$UMOUNT_CMD "$NEWROOT" || fail_closed "RO_UMOUNT_FAILED" "Failed to unmount ro,noload $NEWROOT"
+MOUNTED_NEWROOT=0
+
+if ! "$PYTHON_BIN" "$GUARD_BIN" verify-medium \
+    --dev-name "$DEV_NAME" \
+    --expected-uuid "$TRIAL_UUID" \
+    --expected-sysfs-path "$RESOLVED_SYSFS" \
+    --expected-major-minor "$DEV_MAJOR_MINOR" \
+    --sysfs-root "$SYSFS_ROOT" \
+    --dev-root "$DEV_ROOT" \
+    --blkid-cmd "$BLKID_CMD -o export" 2>"$ERR_LOG"; then
+  fail_closed "MEDIUM_IDENTITY_CHANGED" "$(cat "$ERR_LOG" 2>/dev/null || echo 'USB medium changed before rw mount')"
+fi
+
+# Step 7: Mount exact verified USB medium rw,noatime ONLY after all ro,noload audits & identity checks pass
+$MOUNT_CMD -o rw,noatime "$SELECTED_DEV" "$NEWROOT" \
+  || fail_closed "RW_MOUNT_FAILED" "Failed to mount verified USB root $SELECTED_DEV rw"
+MOUNTED_NEWROOT=1
+
+# Step 8: Migrate API mounts and switch_root into isolated USB Ubuntu rootfs
+mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run"
+$MOUNT_CMD --move "$PROC_ROOT" "$NEWROOT/proc" || fail_closed "MOUNT_MOVE_FAILED" "Failed to move /proc"
+$MOUNT_CMD --move "$SYSFS_ROOT" "$NEWROOT/sys" || fail_closed "MOUNT_MOVE_FAILED" "Failed to move /sys"
+$MOUNT_CMD --move "$DEV_ROOT" "$NEWROOT/dev" || fail_closed "MOUNT_MOVE_FAILED" "Failed to move /dev"
+
+exec $SWITCH_ROOT_CMD "$NEWROOT" /sbin/init

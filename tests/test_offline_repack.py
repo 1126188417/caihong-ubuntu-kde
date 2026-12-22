@@ -208,7 +208,8 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         rep = json.loads((out_bundle / "repack-verify-report.json").read_text(encoding="utf-8"))
         self.assertEqual(rep["repack_status"], "PASSED")
         self.assertTrue(rep["dtb_audit_preserved_in_sha256sums"])
-        self.assertTrue(rep["metadata_roundtrip"]["all_probed_paths_preserved"])
+        self.assertTrue(rep["metadata_roundtrip"]["passed"])
+        self.assertGreaterEqual(rep["metadata_roundtrip"]["probed_path_count"], 4)
         self.assertEqual(rep["post_verify"]["rootfs_inspection"]["modules_verified"], 2)
 
         new_manifest = json.loads((out_bundle / "manifest.json").read_text(encoding="utf-8"))
@@ -290,6 +291,65 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Strict firmware acceptance failed", proc.stderr)
+
+
+
+    def test_5_repack_cli_without_strict_flag_rejects_unverified_with_rc2(self):
+        """R4 Priority 2.1: CLI --repack-bundle WITHOUT --strict MUST still enforce strict mode and exit 2."""
+        out_dir = self.root / "repacked_default_strict_fail"
+        clean_cwd = self.root / "clean_cwd5"
+        clean_cwd.mkdir()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.bundle / "firmware_tool.py"),
+                "--repack-bundle",
+                "--bundle", str(self.bundle),
+                "--source", str(self.fw_src),
+                "--out", str(out_dir),
+            ],
+            cwd=str(clean_cwd),
+            env=self._env_with_tools(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, f"Expected exit code 2 without --strict, got {proc.returncode}\nSTDERR:{proc.stderr}")
+        self.assertIn("Strict firmware acceptance failed", proc.stderr)
+
+    def test_6_metadata_roundtrip_rejects_changed_mode_xattr_hardlink_or_empty(self):
+        """R4 Priority 2.2: Identical paths with changed mode/xattr/symlink/hardlink or empty evidence MUST FAIL."""
+        base = {
+            "/sbin/init": {"inode": 10, "type": "regular", "mode": "0755", "uid": 0, "gid": 0, "links": 1, "symlink_target": None, "xattrs": {}},
+            "/usr/bin/sudo": {"inode": 11, "type": "regular", "mode": "04755", "uid": 0, "gid": 0, "links": 2, "symlink_target": None, "xattrs": {"security.capability": "0x01"}},
+            "/usr/bin/sudoedit": {"inode": 11, "type": "regular", "mode": "04755", "uid": 0, "gid": 0, "links": 2, "symlink_target": None, "xattrs": {"security.capability": "0x01"}},
+        }
+        self.assertTrue(ft.compare_ext4_metadata(base, base)["passed"])
+
+        # Same paths, lost setuid bit (04755 -> 0755)
+        bad_mode = json.loads(json.dumps(base))
+        bad_mode["/usr/bin/sudo"]["mode"] = "0755"
+        cmp_mode = ft.compare_ext4_metadata(base, bad_mode)
+        self.assertFalse(cmp_mode["passed"])
+        self.assertTrue(any(d["field"] == "mode" for d in cmp_mode["diffs"]))
+
+        # Same paths, lost security.capability xattr
+        bad_xattr = json.loads(json.dumps(base))
+        bad_xattr["/usr/bin/sudo"]["xattrs"] = {}
+        cmp_xattr = ft.compare_ext4_metadata(base, bad_xattr)
+        self.assertFalse(cmp_xattr["passed"])
+        self.assertTrue(any(d["field"] == "xattrs" for d in cmp_xattr["diffs"]))
+
+        # Same paths, broken hardlink grouping (different inodes)
+        bad_hl = json.loads(json.dumps(base))
+        bad_hl["/usr/bin/sudoedit"]["inode"] = 99
+        cmp_hl = ft.compare_ext4_metadata(base, bad_hl)
+        self.assertFalse(cmp_hl["passed"])
+        self.assertTrue(any(d["field"] == "hardlink_groups" for d in cmp_hl["diffs"]))
+
+        # Empty metadata snapshot MUST NOT pass
+        cmp_empty = ft.compare_ext4_metadata({}, {})
+        self.assertFalse(cmp_empty["passed"])
 
 
 if __name__ == "__main__":

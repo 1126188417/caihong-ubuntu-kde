@@ -1,0 +1,4 @@
+# Caihong Isolated USB Trial Mode: hide internal Qualcomm UFS (1d84000.ufshc) from udisks2 / desktop auto-mount
+SUBSYSTEM=="block", DEVPATH=="*ufshc*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
+SUBSYSTEM=="block", ENV{ID_PATH}=="*ufshc*", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
+SUBSYSTEM=="block", ENV{ID_PART_ENTRY_NAME}=="userdata", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"

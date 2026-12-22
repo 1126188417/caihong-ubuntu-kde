@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -332,15 +333,124 @@ def _ensure_offline_repack_tools(bundle_dir: Path, verify_bundle_py: Optional[Pa
     return vb_path, mk_path
 
 
-def _snapshot_ext4_metadata(ext4_img: Path, probe_paths: List[str]) -> Dict[str, str]:
-    """Capture mode/uid/gid/symlink metadata from ext4 via debugfs stat for round-trip comparison."""
-    snap: Dict[str, str] = {}
+class StrictFirmwareAcceptanceError(RuntimeError):
+    """Raised when strict firmware acceptance fails (maps to CLI exit code 2)."""
+
+
+def _parse_debugfs_stat(stdout: str) -> Dict[str, object]:
+    """Parse debugfs stat output into structured uid/gid/mode/type/inode/link_count/symlink_target."""
+    info: Dict[str, object] = {
+        "inode": None,
+        "type": None,
+        "mode": None,
+        "uid": None,
+        "gid": None,
+        "links": None,
+        "symlink_target": None,
+    }
+    for raw in stdout.splitlines():
+        ln = raw.strip()
+        m_ino = re.search(r"Inode:\s*(\d+)\s+Type:\s*(\S+)\s+Mode:\s*([0-7]+)", ln)
+        if m_ino:
+            info["inode"] = int(m_ino.group(1))
+            info["type"] = m_ino.group(2)
+            info["mode"] = m_ino.group(3)
+        m_ug = re.search(r"User:\s*(\d+)\s+Group:\s*(\d+)", ln)
+        if m_ug:
+            info["uid"] = int(m_ug.group(1))
+            info["gid"] = int(m_ug.group(2))
+        m_lc = re.search(r"Links:\s*(\d+)", ln)
+        if m_lc:
+            info["links"] = int(m_lc.group(1))
+        m_sym = re.search(r'Fast link dest:\s*"(.*)"', ln)
+        if m_sym:
+            info["symlink_target"] = m_sym.group(1)
+    return info
+
+
+def _read_debugfs_xattrs(debugfs_bin: str, ext4_img: Path, img_path: str) -> Dict[str, str]:
+    """Read extended attributes (including security.capability) from ext4 via debugfs ea_list."""
+    proc = subprocess.run([debugfs_bin, "-R", f"ea_list {img_path}", str(ext4_img)], capture_output=True, text=True, check=False)
+    xattrs: Dict[str, str] = {}
+    if proc.returncode != 0:
+        return xattrs
+    for raw in proc.stdout.splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith(("Extended attributes", "debugfs")):
+            continue
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            xattrs[k.strip()] = v.strip()
+        else:
+            m = re.match(r"^([a-zA-Z0-9._-]+)\s+\(\d+\)$", ln)
+            if m:
+                xattrs[m.group(1)] = "<present>"
+    return xattrs
+
+
+def _snapshot_ext4_metadata(ext4_img: Path, probe_paths: List[str]) -> Dict[str, Dict[str, object]]:
+    """Capture structured uid/gid/mode/special-bits/symlink/hardlink/xattr metadata from ext4 via debugfs."""
+    debugfs_bin = _find_tool("debugfs") or "debugfs"
+    snap: Dict[str, Dict[str, object]] = {}
     for img_path in probe_paths:
-        proc = subprocess.run([_find_tool("debugfs") or "debugfs", "-R", f"stat {img_path}", str(ext4_img)], capture_output=True, text=True, check=False)
+        proc = subprocess.run([debugfs_bin, "-R", f"stat {img_path}", str(ext4_img)], capture_output=True, text=True, check=False)
         if proc.returncode == 0 and "Inode:" in proc.stdout:
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith(("Type:", "User:", "Fast link dest:"))]
-            snap[img_path] = " | ".join(lines)
+            meta = _parse_debugfs_stat(proc.stdout)
+            meta["xattrs"] = _read_debugfs_xattrs(debugfs_bin, ext4_img, img_path)
+            snap[img_path] = meta
     return snap
+
+
+def _hardlink_groups(snap: Dict[str, Dict[str, object]]) -> List[List[str]]:
+    by_inode: Dict[int, List[str]] = {}
+    for path, meta in sorted(snap.items()):
+        ino = meta.get("inode")
+        if isinstance(ino, int):
+            by_inode.setdefault(ino, []).append(path)
+    return sorted([sorted(paths) for paths in by_inode.values() if len(paths) > 1])
+
+
+def compare_ext4_metadata(
+    before: Dict[str, Dict[str, object]],
+    after: Dict[str, Dict[str, object]],
+) -> Dict[str, object]:
+    """Compare actual metadata values (uid, gid, mode/special bits, symlink, hardlink groups, xattrs)."""
+    diffs: List[Dict[str, object]] = []
+    if not before:
+        diffs.append({"path": "*", "field": "evidence", "before": "empty", "after": "empty", "reason": "No metadata evidence captured before repack"})
+
+    before_paths = set(before.keys())
+    after_paths = set(after.keys())
+    for missing in sorted(before_paths - after_paths):
+        diffs.append({"path": missing, "field": "existence", "before": "present", "after": "missing"})
+
+    compare_fields = ("type", "mode", "uid", "gid", "symlink_target", "xattrs")
+    for path in sorted(before_paths & after_paths):
+        b_meta = before[path]
+        a_meta = after[path]
+        for field in compare_fields:
+            if b_meta.get(field) != a_meta.get(field):
+                diffs.append({
+                    "path": path,
+                    "field": field,
+                    "before": b_meta.get(field),
+                    "after": a_meta.get(field),
+                })
+
+    b_hl = _hardlink_groups(before)
+    a_hl = _hardlink_groups(after)
+    if b_hl != a_hl:
+        diffs.append({"path": "*", "field": "hardlink_groups", "before": b_hl, "after": a_hl})
+
+    return {
+        "passed": len(diffs) == 0,
+        "probed_path_count": len(before_paths),
+        "before": before,
+        "after": after,
+        "hardlink_groups_before": b_hl,
+        "hardlink_groups_after": a_hl,
+        "diffs": diffs,
+    }
 
 
 def repack_bundle(
@@ -351,7 +461,7 @@ def repack_bundle(
     expected_hashes: Optional[Dict[str, str]] = None,
     verify_bundle_py: Optional[Path] = None,
     mkbootimg_dir: Optional[Path] = None,
-    strict: bool = False,
+    strict: bool = True,
 ) -> Dict[str, object]:
     bundle_resolved = bundle_dir.resolve()
     out_resolved = ensure_safe_target_root(out_dir)
@@ -376,6 +486,11 @@ def repack_bundle(
         "/etc/systemd/system/default.target",
         "/etc/systemd/system/caihong-firstboot.service",
         "/usr/local/sbin/caihong-firstboot-setup.sh",
+        "/usr/share/wayland-sessions/plasma.desktop",
+        "/etc/sddm.conf.d/10-caihong-wayland.conf",
+        "/usr/bin/sudo",
+        "/usr/bin/passwd",
+        "/usr/bin/ping",
     ]
 
     with tempfile.TemporaryDirectory() as td:
@@ -417,7 +532,7 @@ def repack_bundle(
         report = import_firmware(source_dir, stage, manifest_path, expected_hashes=expected_hashes)
         fw_status = report["firmware_status"]
         if strict and not fw_status["strict_ready"]:
-            raise RuntimeError(
+            raise StrictFirmwareAcceptanceError(
                 f"Strict firmware acceptance failed after import: "
                 f"missing_required={fw_status['missing_required_count']}, "
                 f"unverified_required={fw_status['unverified_required_count']}, "
@@ -435,6 +550,12 @@ def repack_bundle(
             capture_output=True,
         )
         post_meta = _snapshot_ext4_metadata(new_raw, probe_paths)
+        meta_cmp = compare_ext4_metadata(pre_meta, post_meta)
+        if not meta_cmp["passed"]:
+            raise RuntimeError(
+                f"Metadata round-trip verification failed ({len(meta_cmp['diffs'])} diff(s)): "
+                + json.dumps(meta_cmp["diffs"], ensure_ascii=False)
+            )
 
         new_sparse = tmp / "out.sparse.img"
         subprocess.run(["img2simg", str(new_raw), str(new_sparse), "4096"], check=True)
@@ -518,11 +639,7 @@ def repack_bundle(
             "output_bundle": str(out_resolved),
             "hashed_files": ordered_rels,
             "dtb_audit_preserved_in_sha256sums": "dtb-firmware-audit.json" in ordered_rels,
-            "metadata_roundtrip": {
-                "before": pre_meta,
-                "after": post_meta,
-                "all_probed_paths_preserved": set(pre_meta.keys()) == set(post_meta.keys()),
-            },
+            "metadata_roundtrip": meta_cmp,
             "firmware_import": report,
             "post_verify": post_verify_json,
         }
@@ -565,6 +682,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.repack_bundle:
         if not args.bundle or not args.source or not args.out:
             ap.error("--repack-bundle requires --bundle, --source, and --out")
+        # Delivery repack ALWAYS enforces strict origin verification by default
         res = repack_bundle(
             args.bundle,
             args.source,
@@ -573,10 +691,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             expected_hashes=trusted_hashes,
             verify_bundle_py=args.verify_bundle_py,
             mkbootimg_dir=args.mkbootimg_dir,
-            strict=args.strict,
+            strict=True,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        if args.strict and not res["firmware_import"]["firmware_status"]["strict_ready"]:
+        if not res["firmware_import"]["firmware_status"]["strict_ready"]:
             return 2
         return 0
 
@@ -590,6 +708,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except StrictFirmwareAcceptanceError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

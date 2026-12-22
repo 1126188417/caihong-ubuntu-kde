@@ -91,6 +91,19 @@ python3 "$VERIFY_PY" \
   --run-semantic-negatives \
   "${EXTRA_ARGS[@]}"
 
+TRIAL_VER_PY="$SCRIPT_DIR/verify_trial_candidate.py"
+if [[ ! -f "$TRIAL_VER_PY" && -f "$IN_DIR/verify_trial_candidate.py" ]]; then
+  TRIAL_VER_PY="$IN_DIR/verify_trial_candidate.py"
+fi
+if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
+  echo "[verify] 5. Independently unpacking & verifying standalone USB trial boot candidate..."
+  if [[ ! -f "$TRIAL_VER_PY" ]]; then
+    echo "ERROR: verify_trial_candidate.py missing; refusing to skip trial candidate verification." >&2
+    exit 1
+  fi
+  python3 "$TRIAL_VER_PY"     --trial-dir "$IN_DIR/trial-usb"     --mkbootimg-dir "$MKBOOTIMG_DIR"     --install-boot-img "$IN_DIR/INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img"     --report-out "$REPORT_DIR/trial-candidate-verify.json"
+fi
+
 if [[ -d "tests" ]]; then
   echo "[verify] Running full unittest suite (capturing stdout & stderr)..."
   python3 -m unittest discover -s tests -v 2>&1 | tee "$REPORT_DIR/tests.txt"

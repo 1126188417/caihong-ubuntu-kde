@@ -20,10 +20,18 @@ on:
           - 'true'
           - 'false'
       reuse_run_id:
-        description: 'Optional: existing Actions Run ID to reuse kernel/rootfs artifacts (fast ~3 min script/verify run; leave blank for full build)'
+        description: 'Optional: Actions Run ID to reuse kernel/rootfs artifacts (auto-uses verified 50947960403 if inputs match)'
         required: false
         default: ''
         type: string
+      force_full_build:
+        description: 'Force full kernel + rootfs rebuild even if inputs match verified baseline'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -35,26 +43,66 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  VERIFIED_BASELINE_RUN_ID: '50947960403'
+  VERIFIED_BASELINE_COMMIT: 'e13234f06963bd9b9269e2f84ade54d95b71a1bc'
+  VERIFIED_BASELINE_INPUTS_SHA256: 'e5947e04431501dbc4f486072e63b4948e609b363bd09f1de1ae14ce2fa7eaaa'
 
 jobs:
   preflight:
     name: Preflight & Pin Verification
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      reuse_run_id: ${{ steps.reuse_check.outputs.reuse_run_id }}
+      inputs_sha256: ${{ steps.reuse_check.outputs.inputs_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Determine artifact reuse eligibility
+        id: reuse_check
+        env:
+          INPUT_REUSE: ${{ inputs.reuse_run_id }}
+          FORCE_FULL: ${{ inputs.force_full_build || 'false' }}
+        run: |
+          ACTUAL_FP="$(python3 - << 'PYEOF'
+          import hashlib
+          from pathlib import Path
+          h = hashlib.sha256()
+          paths = [Path("sources.lock"), Path("scripts/kernel.sh"), Path("scripts/rootfs.sh")]
+          pdir = Path("patches")
+          if pdir.is_dir():
+              paths.extend(sorted(p for p in pdir.rglob("*") if p.is_file()))
+          for p in paths:
+              h.update(str(p).encode() + b"\0" + p.read_bytes() + b"\0")
+          print(h.hexdigest())
+          PYEOF
+          )"
+          echo "inputs_sha256=$ACTUAL_FP" >> "$GITHUB_OUTPUT"
+          if [[ "$FORCE_FULL" == "true" ]]; then
+            echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
+            echo "[reuse] force_full_build=true -> full kernel+rootfs rebuild"
+          elif [[ -n "$INPUT_REUSE" ]]; then
+            echo "reuse_run_id=$INPUT_REUSE" >> "$GITHUB_OUTPUT"
+            echo "[reuse] Explicit reuse_run_id=$INPUT_REUSE"
+          elif [[ "$ACTUAL_FP" == "$VERIFIED_BASELINE_INPUTS_SHA256" ]]; then
+            echo "reuse_run_id=$VERIFIED_BASELINE_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "[reuse] Kernel+rootfs inputs match verified Run #$VERIFIED_BASELINE_RUN_ID ($VERIFIED_BASELINE_COMMIT) -> reusing kernel-control, kernel-candidate, rootfs-base"
+          else
+            echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
+            echo "[reuse] Kernel+rootfs inputs changed ($ACTUAL_FP != $VERIFIED_BASELINE_INPUTS_SHA256) -> full rebuild"
+          fi
+
       - name: Install GPG verification keyring & test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring device-tree-compiler e2fsprogs zstd android-sdk-libsparse-utils
+          sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring device-tree-compiler e2fsprogs zstd android-sdk-libsparse-utils cpio binutils
 
       - name: Run preflight checks & unit tests
         run: |
-          chmod +x scripts/*.sh scripts/*.py overlay/usr/local/bin/* overlay/usr/local/sbin/*
+          chmod +x scripts/*.sh scripts/*.py trial-usb/*.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
           ./scripts/preflight.sh
           python3 -m unittest discover -s tests -v 2>&1 | tee out/preflight/unit-tests.txt
 
@@ -68,7 +116,7 @@ jobs:
   kernel-control:
     name: Kernel Control (bbe2bb2e)
     needs: preflight
-    if: ${{ inputs.reuse_run_id == '' }}
+    if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -106,7 +154,7 @@ jobs:
   kernel-candidate:
     name: Kernel Candidate (bbe2bb2e + a8e20e37)
     needs: preflight
-    if: ${{ inputs.reuse_run_id == '' }}
+    if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -144,7 +192,7 @@ jobs:
   rootfs-base:
     name: RootFS Base (Ubuntu 26.04 ARM64 + KDE 6.6)
     needs: preflight
-    if: ${{ inputs.reuse_run_id == '' }}
+    if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -187,62 +235,62 @@ jobs:
           persist-credentials: false
 
       - name: Download kernel-candidate (current run)
-        if: ${{ inputs.reuse_run_id == '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-candidate
           path: in/kernel-candidate
 
       - name: Download kernel-control (current run)
-        if: ${{ inputs.reuse_run_id == '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-control
           path: in/kernel-control
 
       - name: Download rootfs-base (current run)
-        if: ${{ inputs.reuse_run_id == '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rootfs-base
           path: in/rootfs-base
 
       - name: Download kernel-candidate (reused run)
-        if: ${{ inputs.reuse_run_id != '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-candidate
           path: in/kernel-candidate
-          run-id: ${{ inputs.reuse_run_id }}
+          run-id: ${{ needs.preflight.outputs.reuse_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download kernel-control (reused run)
-        if: ${{ inputs.reuse_run_id != '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-control
           path: in/kernel-control
-          run-id: ${{ inputs.reuse_run_id }}
+          run-id: ${{ needs.preflight.outputs.reuse_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download rootfs-base (reused run)
-        if: ${{ inputs.reuse_run_id != '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rootfs-base
           path: in/rootfs-base
-          run-id: ${{ inputs.reuse_run_id }}
+          run-id: ${{ needs.preflight.outputs.reuse_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install image packing & DTB audit tools
+      - name: Install image packing & DTB/initramfs tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils device-tree-compiler e2fsprogs kmod python3 zstd git
+            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs kmod python3 zstd git
 
-      - name: Assemble candidate bundle
+      - name: Assemble candidate bundle & standalone USB trial candidate
         run: |
-          chmod +x scripts/pack.sh scripts/*.py scripts/*.sh
+          chmod +x scripts/pack.sh scripts/build-trial-initramfs.sh scripts/*.py scripts/*.sh trial-usb/*.sh
           sudo ./scripts/pack.sh \
             --kernel-candidate in/kernel-candidate \
             --kernel-control in/kernel-control \
@@ -260,7 +308,7 @@ jobs:
 
   verify:
     name: Independent Offline Verification
-    needs: assemble
+    needs: [preflight, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -276,31 +324,31 @@ jobs:
           path: in/bundle
 
       - name: Download kernel-candidate for exact byte verification (current run)
-        if: ${{ inputs.reuse_run_id == '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-candidate
           path: in/kernel-candidate
 
       - name: Download kernel-candidate for exact byte verification (reused run)
-        if: ${{ inputs.reuse_run_id != '' }}
+        if: ${{ needs.preflight.outputs.reuse_run_id != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kernel-candidate
           path: in/kernel-candidate
-          run-id: ${{ inputs.reuse_run_id }}
+          run-id: ${{ needs.preflight.outputs.reuse_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install verification tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils device-tree-compiler e2fsprogs file git python3 zstd xz-utils
+            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 zstd xz-utils
 
       - name: Run offline verification suite
         id: run_verify
         run: |
-          chmod +x scripts/verify.sh scripts/*.py
+          chmod +x scripts/verify.sh scripts/*.py trial-usb/*.sh
           ./scripts/verify.sh \
             --input in/bundle \
             --kernel-ref in/kernel-candidate \
