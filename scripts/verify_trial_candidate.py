@@ -573,6 +573,8 @@ def run_arm64_userland_qemu_checks(
                     "/usr/bin/qemu-aarch64-static",
                     "-E",
                     "LD_LIBRARY_PATH=/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu",
+                    "-E",
+                    "PYTHONDONTWRITEBYTECODE=1",
                 ]
                 return subprocess.run(prefix + cmd, capture_output=True, text=True, check=False, timeout=30)
         else:
@@ -594,6 +596,7 @@ def run_arm64_userland_qemu_checks(
                 "python3_stdlib",
                 [
                     "/usr/bin/python3",
+                    "-B",
                     "-I",
                     "-c",
                     "import argparse, json, os, re, subprocess, sys, tempfile, pathlib, typing; print('PY_STDLIB_OK', sys.version.split()[0])",
@@ -602,7 +605,7 @@ def run_arm64_userland_qemu_checks(
             ),
             (
                 "guard_help",
-                ["/usr/bin/python3", "-I", "/usr/local/sbin/trial_usb_guard.py", "--help"],
+                ["/usr/bin/python3", "-B", "-I", "/usr/local/sbin/trial_usb_guard.py", "--help"],
                 "enumerate-select",
             ),
         ]
@@ -612,6 +615,7 @@ def run_arm64_userland_qemu_checks(
                 "guard_audit_real_rootfs",
                 [
                     "/usr/bin/python3",
+                    "-B",
                     "-I",
                     "/usr/local/sbin/trial_usb_guard.py",
                     "audit-rootfs",
@@ -623,20 +627,24 @@ def run_arm64_userland_qemu_checks(
                 "trial_rootfs_isolated",
             ))
 
-        for name, cmd, expect_substr in checks_spec:
-            proc = _exec(cmd)
-            ok = proc.returncode == 0 and expect_substr in proc.stdout
-            results["checks"][name] = {
-                "passed": ok,
-                "returncode": proc.returncode,
-                "stdout_sample": proc.stdout.strip()[:200],
-                "stderr_sample": proc.stderr.strip()[:200],
-            }
-            if not ok:
-                raise TrialCandidateError(
-                    "ARM64_USERLAND_RUNTIME_FAILED",
-                    f"ARM64 QEMU check '{name}' failed (rc={proc.returncode}): stdout={proc.stdout!r}, stderr={proc.stderr!r}",
-                )
+        try:
+            for name, cmd, expect_substr in checks_spec:
+                proc = _exec(cmd)
+                ok = proc.returncode == 0 and expect_substr in proc.stdout
+                results["checks"][name] = {
+                    "passed": ok,
+                    "returncode": proc.returncode,
+                    "stdout_sample": proc.stdout.strip()[:200],
+                    "stderr_sample": proc.stderr.strip()[:200],
+                }
+                if not ok:
+                    raise TrialCandidateError(
+                        "ARM64_USERLAND_RUNTIME_FAILED",
+                        f"ARM64 QEMU check '{name}' failed (rc={proc.returncode}): stdout={proc.stdout!r}, stderr={proc.stderr!r}",
+                    )
+        finally:
+            if use_sudo and work_root.exists():
+                subprocess.run(["sudo", "-n", "rm", "-rf", str(work_root)], check=False)
 
     return results
 
