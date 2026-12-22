@@ -571,6 +571,76 @@ def repack_bundle(
             else:
                 shutil.copy2(item, dst)
 
+        # Synchronize paired USB trial rootfs if present (refuse mixing stale trial rootfs with repacked install rootfs!)
+        trial_sync_report: Dict[str, object] = {"present": False, "synchronized": False}
+        trial_zst_in = bundle_resolved / "trial-usb" / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+        trial_manifest_in = bundle_resolved / "trial-usb" / "trial-initramfs-manifest.json"
+        if trial_zst_in.is_file() or trial_manifest_in.is_file():
+            if not trial_zst_in.is_file() or not trial_manifest_in.is_file():
+                raise RuntimeError(
+                    "Refusing to mix stale trial artifacts: trial-usb rootfs image or trial-initramfs-manifest.json is incomplete."
+                )
+            t_manifest = json.loads(trial_manifest_in.read_text(encoding="utf-8"))
+            trial_uuid = str(t_manifest.get("trial_uuid", "")).strip()
+            if not trial_uuid:
+                raise RuntimeError("Refusing to mix stale trial artifacts: trial-initramfs-manifest.json missing trial_uuid.")
+
+            t_raw_in = tmp / "trial-in.ext4"
+            t_stage = tmp / "trial-stage"
+            t_stage.mkdir()
+            subprocess.run(["zstd", "-dc", str(trial_zst_in), "-o", str(t_raw_in)], check=True)
+            dumpe2fs = _find_tool("dumpe2fs")
+            if dumpe2fs:
+                sb_out = subprocess.check_output([dumpe2fs, "-h", str(t_raw_in)], text=True)
+                m_u = re.search(r"Filesystem UUID:\s*([0-9a-fA-F-]+)", sb_out)
+                if not m_u or m_u.group(1).strip().lower() != trial_uuid.lower():
+                    raise RuntimeError(
+                        f"Refusing to mix mismatched trial rootfs: ext4 superblock UUID != manifest trial_uuid ({trial_uuid})"
+                    )
+            subprocess.run([_find_tool("debugfs") or "debugfs", "-R", f"rdump / {t_stage}", str(t_raw_in)], check=True)
+
+            t_fw_report = import_firmware(source_dir, t_stage, manifest_path, expected_hashes=expected_hashes)
+            t_fw_status = t_fw_report["firmware_status"]
+            if strict and not t_fw_status["strict_ready"]:
+                raise StrictFirmwareAcceptanceError(
+                    f"Strict firmware acceptance failed on paired USB trial rootfs: failed_ids={t_fw_status['strict_failure_ids']}"
+                )
+
+            t_used_kb = int(subprocess.check_output(["du", "-sk", str(t_stage)], text=True).split()[0])
+            t_img_mb = max(32, (t_used_kb // 1024) + 64)
+            t_raw_out = tmp / "trial-out.ext4"
+            subprocess.run(["truncate", "-s", f"{t_img_mb}M", str(t_raw_out)], check=True)
+            subprocess.run(
+                [
+                    _find_tool("mke2fs") or "mke2fs",
+                    "-t", "ext4", "-b", "4096",
+                    "-U", trial_uuid,
+                    "-L", "caihong-trial",
+                    "-d", str(t_stage),
+                    "-O", "^metadata_csum_seed",
+                    str(t_raw_out),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            t_zst_out = out_resolved / "trial-usb" / "ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+            subprocess.run(["zstd", "-T0", "-9", "-f", str(t_raw_out), "-o", str(t_zst_out)], check=True, capture_output=True)
+            t_manifest["trial_rootfs_bytes"] = t_zst_out.stat().st_size
+            t_manifest["trial_rootfs_sha256"] = sha256_file(t_zst_out)
+            t_manifest["firmware_strict_ready"] = t_fw_status["strict_ready"]
+            t_manifest["dev_incomplete"] = not t_fw_status["strict_ready"]
+            (out_resolved / "trial-usb" / "trial-initramfs-manifest.json").write_text(
+                json.dumps(t_manifest, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            trial_sync_report = {
+                "present": True,
+                "synchronized": True,
+                "trial_uuid": trial_uuid,
+                "trial_rootfs_sha256": t_manifest["trial_rootfs_sha256"],
+                "firmware_strict_ready": t_fw_status["strict_ready"],
+            }
+
         out_zst = out_resolved / "ubuntu-caihong-arm64.ext4.sparse.img.zst"
         subprocess.run(["zstd", "-T0", "-9", "-f", str(new_sparse), "-o", str(out_zst)], check=True, capture_output=True)
 
@@ -641,6 +711,7 @@ def repack_bundle(
             "dtb_audit_preserved_in_sha256sums": "dtb-firmware-audit.json" in ordered_rels,
             "metadata_roundtrip": meta_cmp,
             "firmware_import": report,
+            "trial_rootfs_sync": trial_sync_report,
             "post_verify": post_verify_json,
         }
         (out_resolved / "repack-verify-report.json").write_text(

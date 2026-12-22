@@ -16,7 +16,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$OUT_DIR/INSTALL-ONLY-DO-NOT-BOOT"
+mkdir -p "$OUT_DIR/INSTALL-ONLY-DO-NOT-BOOT" "$OUT_DIR/trial-usb"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 source ./sources.lock
 
@@ -88,10 +88,54 @@ if (( RAW_BYTES >= HIST_SDA14_BYTES )); then
   exit 1
 fi
 
-echo "[pack] Converting ext4 raw image to Android sparse + zstd..."
+echo "[pack] Converting install ext4 raw image to Android sparse + zstd..."
 SPARSE_IMG="$WORK_DIR/ubuntu-caihong-arm64.ext4.sparse.img"
 img2simg "$RAW_IMG" "$SPARSE_IMG" 4096
 zstd -T0 -9 "$SPARSE_IMG" -o "$OUT_DIR/ubuntu-caihong-arm64.ext4.sparse.img.zst"
+rm -f "$RAW_IMG" "$SPARSE_IMG"
+
+# ------------------------------------------------------------------------------
+# Paired USB Trial RootFS + Boot Candidate (strictly isolated from userdata)
+# ------------------------------------------------------------------------------
+TRIAL_UUID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+echo "[pack] Staging paired USB trial rootfs in separate dir (TRIAL_UUID=$TRIAL_UUID)..."
+TRIAL_STAGE="$WORK_DIR/trial-rootfs-stage"
+mv "$STAGE" "$TRIAL_STAGE"
+
+# Bake trial isolation policies directly into the USB trial rootfs
+cat > "$TRIAL_STAGE/.caihong-ubuntu-trial-root" << EOF
+TRIAL_UUID=${TRIAL_UUID}
+ISOLATED_FROM_INTERNAL_UFS=1
+TARGET=oneplus,caihong
+EOF
+chmod 0644 "$TRIAL_STAGE/.caihong-ubuntu-trial-root"
+
+mkdir -p "$TRIAL_STAGE/etc" "$TRIAL_STAGE/etc/xdg" "$TRIAL_STAGE/etc/udev/rules.d" "$TRIAL_STAGE/etc/systemd/system-generators"
+cat > "$TRIAL_STAGE/etc/fstab" << EOF
+# Caihong isolated external USB trial rootfs — internal UFS / userdata strictly excluded
+UUID=${TRIAL_UUID} / ext4 defaults,noatime 0 1
+EOF
+chmod 0644 "$TRIAL_STAGE/etc/fstab"
+
+install -m 0644 trial-usb/policy/etc/xdg/kded_device_automounterrc "$TRIAL_STAGE/etc/xdg/kded_device_automounterrc"
+install -m 0644 trial-usb/policy/etc/udev/rules.d/99-caihong-trial-hide-ufs.rules "$TRIAL_STAGE/etc/udev/rules.d/99-caihong-trial-hide-ufs.rules"
+ln -sf /dev/null "$TRIAL_STAGE/etc/systemd/system-generators/systemd-gpt-auto-generator"
+
+echo "[pack] Auditing staged USB trial rootfs isolation policies before ext4 creation..."
+python3 scripts/trial_usb_guard.py audit-rootfs --expected-uuid "$TRIAL_UUID" --rootfs "$TRIAL_STAGE"
+
+TRIAL_USED_KB=$(du -sk "$TRIAL_STAGE" | awk '{print $1}')
+TRIAL_IMG_MB=$(( (TRIAL_USED_KB / 1024) + 1024 ))
+TRIAL_RAW_IMG="$WORK_DIR/ubuntu-caihong-trial-usb-arm64.ext4.raw"
+truncate -s "${TRIAL_IMG_MB}M" "$TRIAL_RAW_IMG"
+mke2fs -t ext4 -b 4096 -U "$TRIAL_UUID" -L "caihong-trial" -d "$TRIAL_STAGE" -O "^metadata_csum_seed" "$TRIAL_RAW_IMG"
+TRIAL_RAW_BYTES=$(stat -c%s "$TRIAL_RAW_IMG")
+
+TRIAL_ROOTFS_OUT="$OUT_DIR/trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
+echo "[pack] Compressing paired USB trial ext4 image..."
+zstd -T0 -9 "$TRIAL_RAW_IMG" -o "$TRIAL_ROOTFS_OUT"
+rm -f "$TRIAL_RAW_IMG"
+rm -rf "$TRIAL_STAGE"
 
 cp "$ROOTFS_DIR/packages.tsv" "$OUT_DIR/packages.tsv"
 cp "$ROOTFS_DIR/firmware-status.json" "$OUT_DIR/firmware-status.json"
@@ -110,14 +154,21 @@ cp docs/FIRMWARE-PROVENANCE.md "$OUT_DIR/FIRMWARE-PROVENANCE.md"
 cp scripts/trial-usb-select.sh "$OUT_DIR/trial-usb-select.sh"
 cp scripts/trial_usb_guard.py "$OUT_DIR/trial_usb_guard.py"
 cp scripts/verify_trial_candidate.py "$OUT_DIR/verify_trial_candidate.py"
-mkdir -p "$OUT_DIR/trial-usb"
 cp trial-usb/initramfs-trial-usb-init.sh "$OUT_DIR/trial-usb/initramfs-trial-usb-init.sh"
 if [[ -d trial-usb/policy ]]; then
   cp -r trial-usb/policy "$OUT_DIR/trial-usb/policy"
 fi
-echo "[pack] Building standalone offline-verifiable USB trial initramfs & boot candidate..."
+
+echo "[pack] Building paired standalone USB trial initramfs & boot candidate (UUID=$TRIAL_UUID)..."
 chmod +x scripts/build-trial-initramfs.sh
-./scripts/build-trial-initramfs.sh   --kernel-candidate "$KCAND"   --rootfs-tar "$ROOTFS_DIR/ubuntu-rootfs.tar.zst"   --mkbootimg-dir "$WORK_DIR/mkbootimg"   --out "$OUT_DIR/trial-usb"
+./scripts/build-trial-initramfs.sh \
+  --kernel-candidate "$KCAND" \
+  --rootfs-tar "$ROOTFS_DIR/ubuntu-rootfs.tar.zst" \
+  --mkbootimg-dir "$WORK_DIR/mkbootimg" \
+  --trial-uuid "$TRIAL_UUID" \
+  --trial-rootfs-img "$TRIAL_ROOTFS_OUT" \
+  --out "$OUT_DIR/trial-usb"
+
 mkdir -p "$OUT_DIR/tools/mkbootimg"
 cp "$WORK_DIR/mkbootimg/mkbootimg.py" "$WORK_DIR/mkbootimg/unpack_bootimg.py" "$OUT_DIR/tools/mkbootimg/"
 if [[ -d "$WORK_DIR/mkbootimg/gki" ]]; then
@@ -129,11 +180,11 @@ cp "$KCTRL/ufs-source-audit.txt" "$OUT_DIR/control-ufs-audit.txt"
 cp "$KCAND/applied-patches.txt" "$OUT_DIR/applied-patches.txt"
 cp "$KCAND/patch-equivalence-audit.txt" "$OUT_DIR/patch-equivalence-audit.txt"
 
-python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" <<'PYEOF'
+python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" "$TRIAL_UUID" "$TRIAL_RAW_BYTES" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
-out_dir, krel, mkboot_sha, raw_bytes, cmdline = sys.argv[1:6]
+out_dir, krel, mkboot_sha, raw_bytes, cmdline, trial_uuid, trial_raw_bytes = sys.argv[1:8]
 fw = json.loads((Path(out_dir) / "firmware-status.json").read_text(encoding="utf-8"))
 dtb_audit = json.loads((Path(out_dir) / "dtb-firmware-audit.json").read_text(encoding="utf-8"))
 manifest = {
@@ -143,6 +194,10 @@ manifest = {
     "mkbootimg_commit": mkboot_sha,
     "boot_cmdline": cmdline,
     "ext4_raw_bytes": int(raw_bytes),
+    "trial_uuid": trial_uuid,
+    "trial_rootfs_file": "trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst",
+    "trial_rootfs_raw_bytes": int(trial_raw_bytes),
+    "trial_boot_file": "trial-usb/boot-trial-usb-v2.img",
     "firmware_missing_count": fw["missing_count"],
     "firmware_missing_required_count": fw["missing_required_count"],
     "firmware_verified_required_count": fw["verified_required_count"],
@@ -151,6 +206,8 @@ manifest = {
     "dtb_firmware_audit_passed": dtb_audit["passed"],
     "dev_incomplete": not fw["strict_ready"],
     "hardware_test": "NOT_TESTED",
+    "trial_boot_hardware_test": "NOT_TESTED",
+    "arch_restore": "NOT_VERIFIED",
     "device_write_authorized": False,
 }
 (Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -162,8 +219,9 @@ PYEOF
     INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img \
     trial-usb/boot-trial-usb-v2.img \
     trial-usb/initramfs-trial-usb.cpio.zst \
+    trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst \
     trial-usb/trial-initramfs-manifest.json \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
     manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json > SHA256SUMS
 )
-echo "[pack] Candidate bundle assembled successfully."
+echo "[pack] Candidate bundle + paired USB trial images assembled successfully."

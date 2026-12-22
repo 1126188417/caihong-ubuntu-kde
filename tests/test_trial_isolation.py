@@ -307,10 +307,9 @@ class TestTrialUSBIsolation(unittest.TestCase):
 
     # --- R4 Priority 3: Real /init entrypoint execution across all 6 required scenarios ---
 
-    def _run_real_init_scenario(self, scenario: str):
+    def _run_real_init_scenario(self, scenario: str, cmdline_override: str = "", rootfs_mutator=None):
         """Execute REAL trial-usb/initramfs-trial-usb-init.sh in a disposable sandbox with full syscall logging."""
-        sim = self.root / f"sim_{scenario}"
-        sim.mkdir(parents=True)
+        sim = Path(tempfile.mkdtemp(dir=self.root, prefix=f"sim_{scenario}_"))
         proc_dir = sim / "proc"
         sys_dir = sim / "sys"
         dev_dir = sim / "dev"
@@ -321,14 +320,16 @@ class TestTrialUSBIsolation(unittest.TestCase):
 
         # Always attach internal UFS sda14 (Arch userdata) to prove ZERO touch/mount/write
         _make_fake_sysfs(sys_dir, "sda14", "ufs", "8:14", partname="userdata")
-        (proc_dir / "cmdline").write_text(
-            f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={VALID_UUID} systemd.gpt_auto=0 rd.fstab=0\n",
-            encoding="utf-8",
+        cmd_val = cmdline_override if cmdline_override else (
+            f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={VALID_UUID} systemd.gpt_auto=0 rd.fstab=0"
         )
+        (proc_dir / "cmdline").write_text(cmd_val + "\n", encoding="utf-8")
 
         event_log = sim / "events.log"
         attempt_file = sim / "attempt.txt"
         _populate_valid_trial_rootfs(usb_backing := sim / "usb_rootfs_content")
+        if rootfs_mutator is not None:
+            rootfs_mutator(usb_backing)
 
         if scenario == "valid_delayed_usb":
             # USB appears on attempt #2 (delayed enumeration)
@@ -346,7 +347,7 @@ class TestTrialUSBIsolation(unittest.TestCase):
                 f"UUID={VALID_UUID} / ext4 defaults 0 1\nUUID=deadbeef-0000 /other ext4 defaults 0 0\n",
                 encoding="utf-8",
             )
-        elif scenario == "missing_dep":
+        elif scenario in ("missing_dep", "custom_usb_present"):
             _make_fake_sysfs(sys_dir, "sdb1", "usb", "8:17", partname="ubuntu-trial")
 
         # Shim blkid
@@ -362,7 +363,7 @@ class TestTrialUSBIsolation(unittest.TestCase):
             f"if scenario == 'duplicate_uuid':\n"
             f"    print('DEVNAME=/dev/sdb1\\nUUID={VALID_UUID}\\nPARTLABEL=trial-a\\nTYPE=ext4\\n')\n"
             f"    print('DEVNAME=/dev/sdc1\\nUUID={VALID_UUID}\\nPARTLABEL=trial-b\\nTYPE=ext4\\n')\n"
-            f"elif scenario in ('valid_delayed_usb', 'hot_swap_reuse', 'bad_rootfs_config'):\n"
+            f"elif scenario in ('valid_delayed_usb', 'hot_swap_reuse', 'bad_rootfs_config', 'custom_usb_present'):\n"
             f"    print('DEVNAME=/dev/sdb1\\nUUID={VALID_UUID}\\nPARTLABEL=ubuntu-trial\\nTYPE=ext4\\n')\n",
             encoding="utf-8",
         )
@@ -503,6 +504,80 @@ class TestTrialUSBIsolation(unittest.TestCase):
         self.assertLess(ro_idx, rw_idx)
         self.assertLess(rw_idx, sw_idx)
         self.assertTrue(any(e.startswith("MOUNT --move ") for e in events[rw_idx:sw_idx]))
+
+
+
+    # --- R5 Mandatory Failure Regressions ---
+
+    def test_r5_exact_r4_cmdline_missing_uuid_fails_zero_calls(self):
+        r4_cmdline = "console=tty0 ro caihong.trial_usb=1 systemd.gpt_auto=0 rd.fstab=0"
+        proc, events = self._run_real_init_scenario("custom_usb_present", cmdline_override=r4_cmdline)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL-CLOSED [MISSING_TRIAL_UUID]", proc.stderr)
+        self.assertEqual(events, [])
+
+    def test_r5_duplicate_and_malformed_uuid_in_cmdline_rejected_zero_calls(self):
+        dup_cmd = (
+            f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={VALID_UUID} "
+            f"caihong.trial_uuid=99999999-8888-7777-6666-555555555555 systemd.gpt_auto=0 rd.fstab=0"
+        )
+        proc, events = self._run_real_init_scenario("custom_usb_present", cmdline_override=dup_cmd)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL-CLOSED [DUPLICATE_TRIAL_UUID_PARAM]", proc.stderr)
+        self.assertEqual(events, [])
+
+        bad_cmd = "console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid=not-a-valid-uuid systemd.gpt_auto=0 rd.fstab=0"
+        proc2, events2 = self._run_real_init_scenario("custom_usb_present", cmdline_override=bad_cmd)
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertIn("FAIL-CLOSED [INVALID_TRIAL_UUID]", proc2.stderr)
+        self.assertEqual(events2, [])
+
+    def test_r5_mismatched_uuid_cmdline_vs_usb_rejected_zero_rw(self):
+        other_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        cmd = f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={other_uuid} systemd.gpt_auto=0 rd.fstab=0"
+        proc, events = self._run_real_init_scenario("custom_usb_present", cmdline_override=cmd)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL-CLOSED [USB_NOT_FOUND]", proc.stderr)
+        self.assertFalse(any("rw,noatime" in e for e in events))
+        self.assertFalse(any("sda14" in e for e in events))
+
+    def test_r5_bad_marker_or_missing_policy_or_automount_enabled_rejected_zero_rw(self):
+        def _bad_marker(rfs: Path):
+            (rfs / tug.MARKER_FILENAME).write_text(f"TRIAL_UUID={VALID_UUID}\nISOLATED_FROM_INTERNAL_UFS=0\n", encoding="utf-8")
+
+        def _missing_udev(rfs: Path):
+            (rfs / "etc/udev/rules.d/99-caihong-trial-hide-ufs.rules").unlink()
+
+        def _automount_on(rfs: Path):
+            (rfs / "etc/xdg/kded_device_automounterrc").write_text(
+                "# AutomountEnabled=false\n[General]\nAutomountEnabled=true\n", encoding="utf-8"
+            )
+
+        for mutator in (_bad_marker, _missing_udev, _automount_on):
+            proc, events = self._run_real_init_scenario("custom_usb_present", rootfs_mutator=mutator)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(any("rw,noatime" in e for e in events))
+            self.assertFalse(any(e.startswith("SWITCH_ROOT") for e in events))
+            self.assertFalse(any("sda14" in e for e in events))
+
+    def test_r5_sbin_init_symlink_confined_to_rootfs(self):
+        rfs = self.root / "rfs_init_link"
+        _populate_valid_trial_rootfs(rfs)
+        # Replace /sbin/init with an absolute symlink -> /lib/systemd/systemd (Ubuntu merged-usr style)
+        (rfs / "sbin/init").unlink()
+        (rfs / "lib/systemd").mkdir(parents=True, exist_ok=True)
+        (rfs / "lib/systemd/systemd").write_text("#!/bin/sh\n", encoding="utf-8")
+        (rfs / "lib/systemd/systemd").chmod(0o755)
+        os.symlink("/lib/systemd/systemd", rfs / "sbin/init")
+        res = tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
+        self.assertTrue(res["sbin_init"]["sbin_init_verified"])
+        self.assertEqual(res["sbin_init"]["resolved_in_rootfs"], "/lib/systemd/systemd")
+
+        # Broken target must fail
+        (rfs / "lib/systemd/systemd").unlink()
+        with self.assertRaises(tug.TrialIsolationError) as ctx:
+            tug.audit_trial_rootfs_policies(rfs, VALID_UUID)
+        self.assertEqual(ctx.exception.code, "MISSING_SBIN_INIT")
 
 
 if __name__ == "__main__":

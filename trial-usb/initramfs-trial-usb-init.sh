@@ -7,17 +7,21 @@
 # Guarantees fail-closed isolation from internal UFS / Arch Linux (userdata):
 #   1. Checks all required runtime dependencies upfront (fail-closed if missing).
 #   2. Refuses to boot if /proc/cmdline contains root=PARTLABEL=userdata.
-#   3. Requires explicit caihong.trial_uuid=<UUID> kernel parameter.
-#   4. Uses sysfs-first USB bus filtering (zero blkid reads on internal UFS),
+#   3. Requires a UNIQUE, valid RFC-4122 caihong.trial_uuid=<UUID> kernel parameter
+#      (rejects missing, duplicate, or malformed UUID before touching any device).
+#   4. Loads only required modular USB/PHY/SCSI/ext4 drivers if listed in
+#      /etc/trial-initramfs-modules.list (real initramfs mode only).
+#   5. Uses sysfs-first USB bus filtering (zero blkid reads on internal UFS),
 #      handles delayed USB enumeration, and rejects duplicate UUID / non-USB.
-#   5. Mounts verified USB root strictly READ-ONLY with ext4 `ro,noload` FIRST
-#      (zero journal replay writes) and audits fstab, KDE automount, udev/udisks
-#      UFS-hide rule, systemd GPT auto-generator mask, and /sbin/init.
-#   6. Unmounts `ro,noload`, re-verifies exact medium identity (major:minor,
+#   6. Mounts verified USB root strictly READ-ONLY with ext4 `ro,noload` FIRST
+#      (zero journal replay writes) and audits marker, fstab, KDE automount,
+#      udev/udisks UFS-hide rule, systemd GPT auto-generator mask, and /sbin/init
+#      (with rootfs-confined symlink resolution).
+#   7. Unmounts `ro,noload`, re-verifies exact medium identity (major:minor,
 #      sysfs USB path, and UUID) to catch hot-swap or device-name reuse, then
 #      mounts `rw,noatime` ONLY on that exact verified USB device.
-#   7. Migrates /proc, /sys, /dev into /newroot and executes switch_root.
-#   8. On ANY failure: NEVER falls back to internal UFS / PARTLABEL=userdata,
+#   8. Migrates /proc, /sys, /dev into /newroot and executes switch_root.
+#   9. On ANY failure: NEVER falls back to internal UFS / PARTLABEL=userdata,
 #      and NEVER drops to an unsupervised writable rescue shell.
 # ==============================================================================
 set -eu
@@ -33,6 +37,8 @@ BLKID_CMD="${TRIAL_BLKID_CMD:-blkid}"
 MOUNT_CMD="${TRIAL_MOUNT_CMD:-mount}"
 UMOUNT_CMD="${TRIAL_UMOUNT_CMD:-umount}"
 SWITCH_ROOT_CMD="${TRIAL_SWITCH_ROOT_CMD:-switch_root}"
+MODPROBE_CMD="${TRIAL_MODPROBE_CMD:-modprobe}"
+MODULES_LIST="${TRIAL_MODULES_LIST:-/etc/trial-initramfs-modules.list}"
 MAX_WAIT="${TRIAL_MAX_WAIT:-15}"
 SLEEP_SECS="${TRIAL_SLEEP_SECS:-1}"
 TEST_MODE="${TRIAL_TEST_MODE:-0}"
@@ -81,7 +87,7 @@ if [ ! -f "$GUARD_BIN" ]; then
   fail_closed "MISSING_GUARD" "Missing trial isolation guard at $GUARD_BIN"
 fi
 
-# Step 2: Inspect /proc/cmdline (hard reject userdata; require caihong.trial_uuid)
+# Step 2: Inspect /proc/cmdline (hard reject userdata; require unique valid caihong.trial_uuid)
 CMDLINE="$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)"
 case " $CMDLINE " in
   *" root=PARTLABEL=userdata "*|*" PARTLABEL=userdata "*)
@@ -90,16 +96,38 @@ case " $CMDLINE " in
 esac
 
 TRIAL_UUID=""
+UUID_COUNT=0
 for tok in $CMDLINE; do
   case "$tok" in
     caihong.trial_uuid=*)
+      UUID_COUNT=$((UUID_COUNT + 1))
       TRIAL_UUID="${tok#caihong.trial_uuid=}"
       ;;
   esac
 done
 
-if [ -z "$TRIAL_UUID" ]; then
+if [ "$UUID_COUNT" -eq 0 ] || [ -z "$TRIAL_UUID" ]; then
   fail_closed "MISSING_TRIAL_UUID" "Missing required caihong.trial_uuid=<UUID> kernel parameter"
+fi
+
+if [ "$UUID_COUNT" -gt 1 ]; then
+  fail_closed "DUPLICATE_TRIAL_UUID_PARAM" "Duplicate caihong.trial_uuid parameters detected in cmdline ($UUID_COUNT occurrences)"
+fi
+
+if ! printf '%s\n' "$TRIAL_UUID" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+  fail_closed "INVALID_TRIAL_UUID" "Malformed caihong.trial_uuid value: $TRIAL_UUID"
+fi
+
+# Step 2b: Load modular USB/PHY/SCSI/ext4 drivers before enumeration when present
+if [ "$TEST_MODE" != "1" ] && [ -s "$MODULES_LIST" ]; then
+  if command -v "$MODPROBE_CMD" >/dev/null 2>&1 || [ -x "$MODPROBE_CMD" ]; then
+    while IFS= read -r mod_name; do
+      case "$mod_name" in
+        ""|\#*) continue ;;
+      esac
+      "$MODPROBE_CMD" "$mod_name" 2>/dev/null || true
+    done < "$MODULES_LIST"
+  fi
 fi
 
 # Step 3: Sysfs-first USB enumeration + ro,noload marker probe (with bounded retry for delayed USB)
@@ -124,7 +152,7 @@ while [ "$ATTEMPT" -lt "$MAX_WAIT" ]; do
     RESOLVED_SYSFS="$(printf '%s' "$OUT_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin)["resolved_sysfs_path"])')"
     break
   fi
-  if grep -Eq "UUID_DUPLICATE|INTERNAL_USERDATA_FORBIDDEN|MARKER_" "$ERR_LOG" 2>/dev/null; then
+  if grep -Eq "UUID_DUPLICATE|UUID_INVALID|INTERNAL_USERDATA_FORBIDDEN|MARKER_" "$ERR_LOG" 2>/dev/null; then
     fail_closed "ISOLATION_REJECTED" "$(cat "$ERR_LOG")"
   fi
   if [ "$ATTEMPT" -lt "$MAX_WAIT" ]; then
@@ -142,13 +170,9 @@ $MOUNT_CMD -o ro,noload,nosuid,nodev "$SELECTED_DEV" "$NEWROOT" \
   || fail_closed "RO_MOUNT_FAILED" "Failed to mount $SELECTED_DEV read-only (noload)"
 MOUNTED_NEWROOT=1
 
-# Step 5: Audit full trial rootfs isolation policies WHILE STRICTLY READ-ONLY
+# Step 5: Audit full trial rootfs isolation policies + marker + /sbin/init WHILE STRICTLY READ-ONLY
 if ! "$PYTHON_BIN" "$GUARD_BIN" audit-rootfs --expected-uuid "$TRIAL_UUID" --rootfs "$NEWROOT" 2>"$ERR_LOG"; then
   fail_closed "ROOTFS_AUDIT_FAILED" "$(cat "$ERR_LOG" 2>/dev/null || echo 'Trial rootfs failed isolation audit')"
-fi
-
-if [ ! -x "$NEWROOT/sbin/init" ]; then
-  fail_closed "MISSING_SBIN_INIT" "Verified USB rootfs missing executable $NEWROOT/sbin/init"
 fi
 
 # Step 6: Unmount ro,noload (ext4 cannot remount rw directly from noload), then re-verify exact medium identity

@@ -158,7 +158,7 @@ def select_isolated_usb_root(
     sysfs_root: Path,
 ) -> Dict[str, object]:
     """Select the unique, USB-attached, marker-verified trial root partition from an inventory."""
-    if not expected_uuid or not re.match(r"^[0-9a-fA-F-]{8,64}$", expected_uuid):
+    if not expected_uuid or not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", expected_uuid):
         raise TrialIsolationError("UUID_INVALID", f"Invalid expected trial UUID: {expected_uuid!r}")
 
     matches = [c for c in candidates if c.get("uuid", "").lower() == expected_uuid.lower()]
@@ -238,7 +238,7 @@ def enumerate_and_select_usb_root(
     umount_cmd: Optional[List[str]] = None,
 ) -> Dict[str, object]:
     """Filter /sys/class/block by USB transport FIRST (zero blkid reads on internal UFS), then bind marker probe."""
-    if not expected_uuid or not re.match(r"^[0-9a-fA-F-]{8,64}$", expected_uuid):
+    if not expected_uuid or not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", expected_uuid):
         raise TrialIsolationError("UUID_INVALID", f"Invalid expected trial UUID: {expected_uuid!r}")
 
     block_dir = sysfs_root / "class" / "block"
@@ -640,8 +640,70 @@ def audit_systemd_isolation(rootfs_dir: Path) -> Dict[str, object]:
     return {"systemd_gpt_generator_masked": True, "unit_violations": []}
 
 
+def resolve_in_rootfs(rootfs_dir: Path, rel_path: str, max_hops: int = 16) -> Path:
+    """Resolve a path strictly inside rootfs_dir, evaluating absolute & relative symlinks chroot-style."""
+    root = rootfs_dir.resolve()
+    parts = [p for p in rel_path.lstrip("/").split("/") if p and p != "."]
+    cur = root
+    hops = 0
+    idx = 0
+    while idx < len(parts):
+        part = parts[idx]
+        if part == "..":
+            if cur != root:
+                cur = cur.parent
+            idx += 1
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            hops += 1
+            if hops > max_hops:
+                raise TrialIsolationError("SYMLINK_LOOP", f"Too many symlink hops resolving /{rel_path} inside {root}")
+            target = os.readlink(nxt)
+            rem = parts[idx + 1:]
+            if target.startswith("/"):
+                cur = root
+                parts = [p for p in target.lstrip("/").split("/") if p and p != "."] + rem
+            else:
+                parts = [p for p in target.split("/") if p and p != "."] + rem
+            idx = 0
+            continue
+        cur = nxt
+        idx += 1
+    try:
+        cur.relative_to(root)
+    except ValueError as exc:
+        raise TrialIsolationError("SYMLINK_ESCAPE", f"Path /{rel_path} escapes rootfs {root}") from exc
+    return cur
+
+
+def audit_sbin_init(rootfs_dir: Path) -> Dict[str, object]:
+    """Verify /sbin/init exists and resolves inside rootfs_dir to an executable regular file."""
+    try:
+        resolved = resolve_in_rootfs(rootfs_dir, "sbin/init")
+    except TrialIsolationError:
+        raise
+    if not resolved.is_file():
+        raise TrialIsolationError(
+            "MISSING_SBIN_INIT",
+            f"Trial rootfs /sbin/init does not resolve to a regular file inside {rootfs_dir} (got {resolved})",
+        )
+    mode = resolved.stat().st_mode
+    if (mode & 0o111) == 0:
+        raise TrialIsolationError(
+            "SBIN_INIT_NOT_EXECUTABLE",
+            f"Resolved /sbin/init ({resolved}) is not executable (mode={oct(mode & 0o7777)})",
+        )
+    rel_resolved = "/" + str(resolved.relative_to(rootfs_dir.resolve())).replace("\\", "/")
+    return {"sbin_init_verified": True, "resolved_in_rootfs": rel_resolved, "mode": oct(mode & 0o7777)}
+
+
 def audit_trial_rootfs_policies(rootfs_dir: Path, expected_uuid: str) -> Dict[str, object]:
-    """Run complete multi-layer trial rootfs isolation audit (fstab + KDE + udev/udisks2 + systemd)."""
+    """Run complete multi-layer trial rootfs isolation audit (marker + fstab + KDE + udev/udisks2 + systemd + /sbin/init)."""
+    if not expected_uuid or not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", expected_uuid):
+        raise TrialIsolationError("UUID_INVALID", f"Invalid expected trial UUID: {expected_uuid!r}")
+    marker = load_marker_file(rootfs_dir / MARKER_FILENAME)
+    _verify_marker_dict(marker, expected_uuid)
     fstab_path = rootfs_dir / "etc/fstab"
     if not fstab_path.is_file():
         raise TrialIsolationError("FSTAB_MISSING", f"Missing {fstab_path}")
@@ -649,12 +711,15 @@ def audit_trial_rootfs_policies(rootfs_dir: Path, expected_uuid: str) -> Dict[st
     am_res = audit_automount_policy(rootfs_dir)
     udev_res = audit_udev_udisks_isolation(rootfs_dir)
     sd_res = audit_systemd_isolation(rootfs_dir)
+    init_res = audit_sbin_init(rootfs_dir)
     return {
         "trial_rootfs_isolated": True,
+        "marker": marker,
         "fstab": fstab_res,
         "automount": am_res,
         "udev_udisks": udev_res,
         "systemd": sd_res,
+        "sbin_init": init_res,
     }
 
 

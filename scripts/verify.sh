@@ -101,7 +101,17 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
     echo "ERROR: verify_trial_candidate.py missing; refusing to skip trial candidate verification." >&2
     exit 1
   fi
-  python3 "$TRIAL_VER_PY"     --trial-dir "$IN_DIR/trial-usb"     --mkbootimg-dir "$MKBOOTIMG_DIR"     --install-boot-img "$IN_DIR/INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img"     --report-out "$REPORT_DIR/trial-candidate-verify.json"
+  TRIAL_EXTRA=()
+  if [[ -n "$KERNEL_REF" ]]; then
+    TRIAL_EXTRA+=(--kernel-ref "$KERNEL_REF")
+  fi
+  python3 "$TRIAL_VER_PY" \
+    --trial-dir "$IN_DIR/trial-usb" \
+    --mkbootimg-dir "$MKBOOTIMG_DIR" \
+    --install-boot-img "$IN_DIR/INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img" \
+    --require-trial-rootfs \
+    --report-out "$REPORT_DIR/trial-candidate-verify.json" \
+    "${TRIAL_EXTRA[@]}"
 fi
 
 if [[ -d "tests" ]]; then

@@ -344,7 +344,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 zstd xz-utils
+            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 qemu-user-static zstd xz-utils
 
       - name: Run offline verification suite
         id: run_verify

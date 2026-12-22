@@ -80,5 +80,58 @@ class TestTrialCandidateVerifier(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+
+    def test_r5_cmdline_uuid_validation_rejects_r4_missing_duplicate_invalid(self):
+        valid_u = "11111111-2222-4333-8444-555555555555"
+        ok = f"console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid={valid_u} systemd.gpt_auto=0 rd.fstab=0"
+        self.assertEqual(vtc.extract_cmdline_trial_uuid(ok), valid_u)
+
+        r4_cmd = "console=tty0 ro caihong.trial_usb=1 systemd.gpt_auto=0 rd.fstab=0"
+        with self.assertRaises(vtc.TrialCandidateError) as ctx:
+            vtc.extract_cmdline_trial_uuid(r4_cmd)
+        self.assertEqual(ctx.exception.code, "TRIAL_CMDLINE_MISSING_UUID")
+
+        dup_cmd = f"{ok} caihong.trial_uuid={valid_u}"
+        with self.assertRaises(vtc.TrialCandidateError) as ctx:
+            vtc.extract_cmdline_trial_uuid(dup_cmd)
+        self.assertEqual(ctx.exception.code, "TRIAL_CMDLINE_DUPLICATE_UUID")
+
+        bad_cmd = "console=tty0 ro caihong.trial_usb=1 caihong.trial_uuid=bad-uuid systemd.gpt_auto=0 rd.fstab=0"
+        with self.assertRaises(vtc.TrialCandidateError) as ctx:
+            vtc.extract_cmdline_trial_uuid(bad_cmd)
+        self.assertEqual(ctx.exception.code, "TRIAL_CMDLINE_INVALID_UUID")
+
+    def test_r5_kernel_config_audit_detects_builtin_modular_and_blockers(self):
+        kdir = self.root / "kref"
+        kdir.mkdir()
+        (kdir / "config").write_text(
+            "CONFIG_BLK_DEV_INITRD=y\n"
+            "CONFIG_RD_ZSTD=y\n"
+            "CONFIG_USB=y\n"
+            "CONFIG_USB_DWC3=y\n"
+            "CONFIG_USB_DWC3_QCOM=y\n"
+            "CONFIG_USB_XHCI_HCD=y\n"
+            "CONFIG_USB_XHCI_PLATFORM=y\n"
+            "CONFIG_PHY_QCOM_QMP_USB=y\n"
+            "CONFIG_SCSI=y\n"
+            "CONFIG_BLK_DEV_SD=y\n"
+            "CONFIG_USB_STORAGE=m\n"
+            "CONFIG_EXT4_FS=y\n",
+            encoding="utf-8",
+        )
+        ir = self.root / "ir_cfg"
+        (ir / "etc").mkdir(parents=True)
+        (ir / "etc/trial-initramfs-modules.list").write_text("usb-storage\n", encoding="utf-8")
+        rep = vtc.audit_kernel_early_boot_config(kdir, ir, "6.19.0-caihong-candidate")
+        self.assertTrue(rep["audited"])
+        self.assertEqual(rep["symbols"]["CONFIG_USB_STORAGE"], "m")
+        self.assertEqual(rep["kernel_driver_blockers"], [])
+
+        # Missing CONFIG_RD_ZSTD must surface as explicit blocker
+        (kdir / "config").write_text("# CONFIG_RD_ZSTD is not set\nCONFIG_EXT4_FS=y\n", encoding="utf-8")
+        rep2 = vtc.audit_kernel_early_boot_config(kdir, ir, "6.19.0-caihong-candidate")
+        self.assertIn("CONFIG_RD_ZSTD=n", rep2["kernel_driver_blockers"])
+
+
 if __name__ == "__main__":
     unittest.main()
