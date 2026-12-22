@@ -130,9 +130,16 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
 fi
 
 R8_DUAL_PY="$SCRIPT_DIR/verify_r8_dual_root.py"
-if [[ -f "$R8_DUAL_PY" && -f "$IN_DIR/trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst" ]]; then
-  echo "[verify] 6. Independently auditing R8 desktop, PowerDevil, zram & board configs on BOTH ext4 roots..."
-  python3 "$R8_DUAL_PY"     --bundle-dir "$IN_DIR"     --report-out "$REPORT_DIR/r8-desktop-hardware-audit.json"
+# Legacy standalone bundles predate this contract. CI explicitly requires it.
+R8_REQUIRED="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("r8_dual_audit") is True))' "$IN_DIR/manifest.json")"
+if [[ "$R8_REQUIRED" == 1 || -n "${R8_EXPECT_ZRAM:-}" ]]; then
+  echo "[verify] 6. Independently auditing installed and USB roots..."
+  r8_args=()
+  if [[ -n "${R8_EXPECT_ZRAM:-}" ]]; then
+    r8_args+=(--zram "$R8_EXPECT_ZRAM")
+  fi
+  python3 "$R8_DUAL_PY" --bundle-dir "$IN_DIR" "${r8_args[@]}" \
+    --report-out "$REPORT_DIR/r8-desktop-hardware-audit.json"
 fi
 
 if [[ -d "tests" ]]; then

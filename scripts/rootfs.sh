@@ -49,7 +49,6 @@ mmdebstrap \
   --components="main,universe" \
   --include="$PKG_CSV" \
   --dpkgopt='path-exclude=/usr/share/doc/*' \
-  --customize-hook='chroot "$1" locale-gen zh_CN.UTF-8 en_US.UTF-8 || true' \
   "$UBUNTU_SUITE" \
   "$ROOTFS_DIR" \
   "deb ${UBUNTU_MIRROR} ${UBUNTU_SUITE} main universe" \
@@ -67,11 +66,19 @@ fi
 if [[ -f "$ROOTFS_DIR/etc/locale.gen" ]]; then
   sed -i 's/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' "$ROOTFS_DIR/etc/locale.gen"
   sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$ROOTFS_DIR/etc/locale.gen"
-  chroot "$ROOTFS_DIR" locale-gen || true
+  chroot "$ROOTFS_DIR" locale-gen
 fi
+chroot "$ROOTFS_DIR" locale -a | grep -ix 'zh_CN.utf8'
+chroot "$ROOTFS_DIR" update-locale LANG=zh_CN.UTF-8
+# These groups must exist before firstboot runs useradd.
+for grp in sudo video audio render netdev plugdev; do
+  chroot "$ROOTFS_DIR" getent group "$grp" >/dev/null || chroot "$ROOTFS_DIR" groupadd --system "$grp"
+done
 
 # Verify APT/PackageKit metadata query for an ARM64 package inside isolated chroot (read-only)
-chroot "$ROOTFS_DIR" apt-cache show --no-all-versions jq > "$OUT_DIR/apt-arm64-query-sample.txt" 2>&1 || true
+chroot "$ROOTFS_DIR" apt-cache show --no-all-versions jq:arm64 > "$OUT_DIR/apt-arm64-query-sample.txt"
+grep -Fx 'Architecture: arm64' "$OUT_DIR/apt-arm64-query-sample.txt"
+grep -E '^(Package|Version|Architecture):' "$OUT_DIR/apt-arm64-query-sample.txt"
 
 ln -sf /lib/systemd/system/graphical.target "$ROOTFS_DIR/etc/systemd/system/default.target"
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"

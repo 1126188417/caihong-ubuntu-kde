@@ -6,6 +6,7 @@ import argparse
 import configparser
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -118,10 +119,13 @@ def audit_ext4_root(ext4_img: Path, label: str, zram_expected: bool = True) -> D
         if not ok:
             missing.append(p)
         elif p in ("/usr/local/sbin/caihong-firstboot-setup.sh", "/usr/local/bin/caihong-scale"):
-            if "Mode:  0755" not in stat_out and "Mode:  0750" not in stat_out and "Mode:  0700" not in stat_out:
+            if not re.search(r"Mode:\s+0?755\b", stat_out):
                 content_errors.append(f"{p} is not executable (stat={stat_out.splitlines()[1] if len(stat_out.splitlines()) > 1 else ''})")
 
-    for p in FORBIDDEN_PATHS:
+    banned = list(FORBIDDEN_PATHS)
+    if not zram_expected:
+        banned.append("/etc/systemd/zram-generator.conf.d/60-caihong-8gb.conf")
+    for p in banned:
         ok, _ = _debugfs_stat(ext4_img, p)
         if ok:
             forbidden_present.append(p)
@@ -173,30 +177,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--install-ext4", type=Path, default=None)
     ap.add_argument("--trial-ext4", type=Path, default=None)
     ap.add_argument("--report-out", type=Path, required=True)
+    ap.add_argument("--zram", choices=("true", "false"), default=None)
     args = ap.parse_args(argv)
+    expected = args.zram != "false"
+    if args.bundle_dir:
+        meta = json.loads((args.bundle_dir / "manifest.json").read_text())
+        expected = meta["zram_enabled"]
+        if type(expected) is not bool or (args.zram is not None and (args.zram == "true") != expected):
+            raise RuntimeError("zram state differs from requested build")
+        if meta.get("r8_dual_audit") is not True:
+            raise RuntimeError("Missing R8 audit contract")
 
     with tempfile.TemporaryDirectory(prefix="caihong-r8-dual-root-") as td:
         tmp = Path(td)
         inst_img = args.install_ext4
         trial_img = args.trial_ext4
         if args.bundle_dir:
-            simg_zst = args.bundle_dir / "INSTALL-ONLY-DO-NOT-BOOT/ubuntu-caihong-arm64.simg.zst"
+            simg_zst = args.bundle_dir / "ubuntu-caihong-arm64.ext4.sparse.img.zst"
             if not simg_zst.is_file():
-                simg_zst = args.bundle_dir / "ubuntu-caihong-arm64.simg.zst"
+                raise FileNotFoundError(simg_zst)
             simg_raw = tmp / "install.simg"
             inst_img = tmp / "install.ext4"
-            subprocess.run(["zstd", "-dc", str(simg_zst), "-o", str(simg_raw)], check=True, capture_output=True)
+            subprocess.run(["zstd", "-d", str(simg_zst), "-o", str(simg_raw)], check=True, capture_output=True)
             subprocess.run(["simg2img", str(simg_raw), str(inst_img)], check=True, capture_output=True)
             simg_raw.unlink(missing_ok=True)
+            install_res = audit_ext4_root(inst_img, "install_rootfs_ext4", expected)
+            inst_img.unlink()
             trial_zst = args.bundle_dir / "trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst"
             trial_img = tmp / "trial.ext4"
-            subprocess.run(["zstd", "-dc", str(trial_zst), "-o", str(trial_img)], check=True, capture_output=True)
+            subprocess.run(["zstd", "-d", str(trial_zst), "-o", str(trial_img)], check=True, capture_output=True)
 
         if not inst_img or not trial_img:
             raise RuntimeError("Provide either --bundle-dir or both --install-ext4 and --trial-ext4")
 
-        install_res = audit_ext4_root(inst_img, "install_rootfs_ext4")
-        trial_res = audit_ext4_root(trial_img, "trial_usb_rootfs_ext4")
+        if not args.bundle_dir:
+            install_res = audit_ext4_root(inst_img, "install_rootfs_ext4", expected)
+        trial_res = audit_ext4_root(trial_img, "trial_usb_rootfs_ext4", expected)
     all_passed = bool(install_res["passed"] and trial_res["passed"])
 
     report = {
@@ -204,6 +220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "hardware_test": "NOT_TESTED",
         "arch_restore": "NOT_VERIFIED",
         "device_write_authorized": False,
+        "zram_expected": expected,
         "install_root": install_res,
         "trial_usb_root": trial_res,
     }

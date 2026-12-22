@@ -76,6 +76,10 @@ zstd -dc "$ROOTFS_DIR/ubuntu-rootfs.tar.zst" | tar --numeric-owner --xattrs --ac
 zstd -dc "$KCAND/modules.tar.zst" | tar --numeric-owner -xf - -C "$STAGE"
 depmod -b "$STAGE" "$KREL"
 
+ZRAM_ENABLED=false
+if [[ -f "$STAGE/etc/systemd/zram-generator.conf.d/60-caihong-8gb.conf" ]]; then
+  ZRAM_ENABLED=true
+fi
 USED_KB=$(du -sk "$STAGE" | awk '{print $1}')
 IMG_MB=$(( (USED_KB / 1024) + 1024 ))
 RAW_IMG="$WORK_DIR/ubuntu-caihong-arm64.ext4.raw"
@@ -149,6 +153,7 @@ cp overlay/usr/share/caihong/firmware-manifest.json "$OUT_DIR/firmware-manifest.
 cp scripts/local-firmware-import.sh "$OUT_DIR/local-firmware-import.sh"
 cp scripts/firmware_tool.py "$OUT_DIR/firmware_tool.py"
 cp scripts/verify.sh "$OUT_DIR/verify.sh"
+cp scripts/verify_r8_dual_root.py "$OUT_DIR/verify_r8_dual_root.py"
 cp scripts/verify_bundle.py "$OUT_DIR/verify_bundle.py"
 cp docs/FIRMWARE-PROVENANCE.md "$OUT_DIR/FIRMWARE-PROVENANCE.md"
 cp scripts/trial-usb-select.sh "$OUT_DIR/trial-usb-select.sh"
@@ -183,7 +188,7 @@ if [[ -f "$KCAND/config" ]]; then
   cp "$KCAND/config" "$OUT_DIR/kernel-candidate.config"
 fi
 
-python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" "$TRIAL_UUID" "$TRIAL_RAW_BYTES" <<'PYEOF'
+python3 - "$OUT_DIR" "$KREL" "$MKBOOTIMG_SHA" "$RAW_BYTES" "$CMDLINE" "$TRIAL_UUID" "$TRIAL_RAW_BYTES" "$ZRAM_ENABLED" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -193,6 +198,8 @@ dtb_audit = json.loads((Path(out_dir) / "dtb-firmware-audit.json").read_text(enc
 manifest = {
     "target": "caihong-8gb-ubuntu-26.04-arm64-kde",
     "kernel_release": krel,
+    "r8_dual_audit": True,
+    "zram_enabled": sys.argv[8] == "true",
     "kernel_variant": "candidate",
     "mkbootimg_commit": mkboot_sha,
     "boot_cmdline": cmdline,
@@ -225,6 +232,6 @@ PYEOF
     trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst \
     trial-usb/trial-initramfs-manifest.json \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
-    manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json kernel-candidate.config > SHA256SUMS
+    verify_r8_dual_root.py manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json kernel-candidate.config > SHA256SUMS
 )
 echo "[pack] Candidate bundle + paired USB trial images assembled successfully."

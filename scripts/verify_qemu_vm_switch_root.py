@@ -276,6 +276,8 @@ def _qmp_hotplug_usb(sock_path: Path, usb_img_path: Path) -> Tuple[bool, str]:
         }).encode() + b"\n")
         buf += s.recv(4096)
         s.close()
+        if b'"error"' in buf:
+            return False, buf.decode("utf-8", errors="replace")[-400:]
         return True, buf.decode("utf-8", errors="replace")[:400]
     except Exception as exc:
         return False, str(exc)
@@ -296,6 +298,7 @@ def _run_vm_case(
     attach_usb_kbd: bool = False,
 ) -> Dict[str, object]:
     """Launch isolated qemu-system-aarch64 TCG VM, stream serial log, optionally hotplug USB via QMP, and verify internal disk hash."""
+    print(f"[vm] Starting {name}, deadline {timeout_secs}s", flush=True)
     sha_before = sha256_file(internal_disk)
     cmd = [
         qemu_bin,
@@ -331,6 +334,7 @@ def _run_vm_case(
     t0 = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     lines: List[str] = []
+    hotplug_attempted = False
     hotplugged = False
     hotplug_note = ""
     stop_hit: Optional[str] = None
@@ -355,7 +359,7 @@ def _run_vm_case(
         nonlocal pid1_init_seen, usb_root_selected_line, switch_root_seen
         nonlocal systemd_pid1_seen, multi_user_reached, login_prompt_seen
         nonlocal sddm_seen, plasma_seen, usb_kbd_enumerated, fail_closed_line
-        nonlocal hotplugged, hotplug_note, stop_hit
+        nonlocal hotplugged, hotplug_note, stop_hit, hotplug_attempted
         if "[caihong-trial-init] PID=1 starting" in clean:
             pid1_init_seen = True
         if "verified USB root=" in clean:
@@ -372,17 +376,20 @@ def _run_vm_case(
             sddm_seen = True
         if "plasmashell" in clean.lower() or "startplasma" in clean.lower():
             plasma_seen = True
-        if "QEMU USB Keyboard" in clean or "usb-kbd" in clean or "hid-generic" in clean:
+        if "QEMU USB Keyboard" in clean and ("Product:" in clean or "input:" in clean):
             usb_kbd_enumerated = True
-        if "FAIL-CLOSED [" in clean and not fail_closed_line:
+        if re.search(r"FAIL-CLOSED \[[A-Z_0-9]+\]", clean) and not fail_closed_line:
             fail_closed_line = clean
 
-        if delayed_usb_disk is not None and qmp_sock and pid1_init_seen and not hotplugged:
+        if delayed_usb_disk is not None and qmp_sock and pid1_init_seen and not hotplug_attempted:
+            hotplug_attempted = True
             time.sleep(2.5)
             hotplugged, hotplug_note = _qmp_hotplug_usb(qmp_sock, delayed_usb_disk)
 
         if not stop_hit:
             for pat in stop_patterns:
+                if pat == "FAIL-CLOSED [" and not fail_closed_line:
+                    continue
                 if pat in clean:
                     stop_hit = pat
                     break
@@ -391,6 +398,8 @@ def _run_vm_case(
         while True:
             elapsed = time.monotonic() - t0
             if elapsed >= timeout_secs:
+                if pending:
+                    lines.append(pending.decode("utf-8", errors="replace"))
                 break
             rlist, _, _ = select.select([fd], [], [], 0.5)
             if rlist:
@@ -416,7 +425,6 @@ def _run_vm_case(
                     if pending:
                         lines.append(pending.decode("utf-8", errors="replace").rstrip("\r"))
                         pending = b""
-                    time.sleep(1.0)
                     break
             elif proc.poll() is not None:
                 if pending:
@@ -434,7 +442,9 @@ def _run_vm_case(
                 proc.kill()
                 proc.wait(timeout=5)
 
+    proc.stdout.close()
     elapsed = round(time.monotonic() - t0, 2)
+    print(f"[vm] {name} elapsed={elapsed}s switch_root={switch_root_seen} systemd={systemd_pid1_seen} stop={stop_hit!r} reason={fail_closed_line[:160]!r}", flush=True)
     sha_after = sha256_file(internal_disk)
     # Extract key serial summary lines (initramfs + systemd + errors)
     interesting = [
@@ -454,9 +464,10 @@ def _run_vm_case(
         "systemd_pid1_seen": systemd_pid1_seen,
         "reached_multi_user_target": multi_user_reached,
         "login_prompt_seen": login_prompt_seen,
-        "sddm_seen": sddm_seen,
-        "plasma_seen": plasma_seen,
+        "sddm_log_hint": sddm_seen, "sddm_session": "NOT_TESTED",
+        "plasma_log_hint": plasma_seen, "plasma_session": "NOT_TESTED",
         "usb_kbd_attached_same_bus": attach_usb_kbd,
+        "usb_kbd_key_events": "NOT_TESTED",
         "usb_kbd_enumerated": usb_kbd_enumerated if attach_usb_kbd else None,
         "fail_closed_line": fail_closed_line,
         "stop_pattern_hit": stop_hit,
@@ -465,8 +476,8 @@ def _run_vm_case(
         "simulated_internal_disk": {
             "sha256_before": sha_before,
             "sha256_after": sha_after,
-            "zero_writes_verified_by_hash": (sha_before == sha_after),
-            "zero_reads_note": "Equal file SHA256 proves zero writes to simulated internal disk; zero blkid/mount reads on non-USB disks is enforced by sysfs-first filtering in /init and trial_usb_guard.py (not provable from disk hash alone).",
+            "final_content_unchanged": (sha_before == sha_after),
+            "zero_reads_note": "An equal final SHA256 shows no persistent content change. It cannot exclude transient writes; zero blkid/mount reads on non-USB disks is enforced by sysfs-first filtering in /init and trial_usb_guard.py (not provable from disk hash alone).",
         },
         "serial_total_lines": len(lines),
         "serial_summary_lines": interesting[:60],
@@ -555,6 +566,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             attach_usb_kbd=True,
         )
 
+        usb_pos.unlink()
+
         # Case 2: Negative — No USB drive attached (only simulated internal disk)
         res_no_usb = _run_vm_case(
             "vm_negative_no_usb",
@@ -575,6 +588,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             stop_patterns=["FAIL-CLOSED ["],
         )
 
+        usb_wrong.unlink()
+
         # Case 4: Negative — Duplicate UUID on two USB drives
         usb_dup1 = tmp / "usb-dup1.ext4"
         usb_dup2 = tmp / "usb-dup2.ext4"
@@ -587,6 +602,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             timeout_secs=60,
             stop_patterns=["FAIL-CLOSED ["],
         )
+
+        usb_dup1.unlink()
+        usb_dup2.unlink()
 
         # Case 5: Delayed USB hotplug via QMP after /init starts polling
         usb_delayed = tmp / "usb-delayed.ext4"
@@ -603,30 +621,39 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pos_ok = bool(
         res_pos["pid1_init_seen"]
+        and res_pos["usb_root_selected_line"]
         and res_pos["switch_root_seen"]
         and res_pos["systemd_pid1_seen"]
-        and res_pos["simulated_internal_disk"]["zero_writes_verified_by_hash"]
+        and res_pos["simulated_internal_disk"]["final_content_unchanged"]
     )
     no_usb_ok = bool(
         "USB_NOT_FOUND" in res_no_usb["fail_closed_line"]
+        and res_no_usb["pid1_init_seen"]
+        and not res_no_usb["switch_root_seen"]
         and not res_no_usb["systemd_pid1_seen"]
-        and res_no_usb["simulated_internal_disk"]["zero_writes_verified_by_hash"]
+        and res_no_usb["simulated_internal_disk"]["final_content_unchanged"]
     )
     wrong_uuid_ok = bool(
         "USB_NOT_FOUND" in res_wrong_uuid["fail_closed_line"]
+        and res_wrong_uuid["pid1_init_seen"]
+        and not res_wrong_uuid["switch_root_seen"]
         and not res_wrong_uuid["systemd_pid1_seen"]
-        and res_wrong_uuid["simulated_internal_disk"]["zero_writes_verified_by_hash"]
+        and res_wrong_uuid["simulated_internal_disk"]["final_content_unchanged"]
     )
     dup_uuid_ok = bool(
         "ISOLATION_REJECTED" in res_dup_uuid["fail_closed_line"]
+        and res_dup_uuid["pid1_init_seen"]
+        and not res_dup_uuid["switch_root_seen"]
         and not res_dup_uuid["systemd_pid1_seen"]
-        and res_dup_uuid["simulated_internal_disk"]["zero_writes_verified_by_hash"]
+        and res_dup_uuid["simulated_internal_disk"]["final_content_unchanged"]
     )
     delayed_ok = bool(
         res_delayed["delayed_usb_hotplugged"]
+        and res_delayed["pid1_init_seen"]
+        and res_delayed["usb_root_selected_line"]
         and res_delayed["switch_root_seen"]
         and res_delayed["systemd_pid1_seen"]
-        and res_delayed["simulated_internal_disk"]["zero_writes_verified_by_hash"]
+        and res_delayed["simulated_internal_disk"]["final_content_unchanged"]
     )
 
     all_passed = pos_ok and no_usb_ok and wrong_uuid_ok and dup_uuid_ok and delayed_ok

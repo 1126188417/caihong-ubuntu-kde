@@ -11,7 +11,7 @@
       "commit": "bbe2bb2ede48c4a619e3646627f56f53b7117c5a",
       "candidate_patch": "a8e20e37",
       "license": "GPL-2.0-only",
-      "decision": "reused_verified_r3_kernels",
+      "decision": "reuse_only_if_verified_otherwise_build",
       "ancestry_verified": {
         "f72045871_ufs_flow_control_in_bbe2bb2e": true,
         "9ad8cca57_ath12k_5ghz_in_bbe2bb2e": true
@@ -24,7 +24,7 @@
       "commit": "05d4662f1",
       "license": "GPL-2.0-only (referenced policy)",
       "decision": "policy_enforced_no_slot_tools_installed",
-      "notes": "Default Ubuntu image intentionally omits caihong-slot, caihong-mark-boot-successful, caihong-grow-rootfs, and internal UFS automount so single-system B-slot Arch userdata is never touched or slot-switched."
+      "notes": "Slot switching, auto-grow and internal automount are excluded by design. Hardware isolation remains untested."
     },
     {
       "id": "osilvfe-board-configs",
@@ -52,9 +52,8 @@
       "repo": "https://github.com/onlymykazari/caihong-linux-rootfs",
       "commit": "c053a023a645154eabdebf63fee06e63ad863b35",
       "upstream_issue": "https://github.com/bluez/bluez/issues/2814",
-      "ubuntu_resolute_bluez_version": "5.85-4",
-      "decision": "system_package_retained_unaffected",
-      "notes": "The 512-byte HoG Report Map truncation was introduced in BlueZ 5.88 when HoG switched to shared/hog + bt_gatt_client. Ubuntu 26.04 resolute ships bluez 5.85-4 (pre-5.88), so system bluez is retained without downgrade or custom deb. Real Bluetooth keyboard HID probing remains hardware NOT_TESTED."
+      "decision": "retain_system_bluez_pending_hid_test",
+      "notes": "Read actual version from packages.tsv. Long report handling and hardware keyboard input are unconfirmed."
     },
     {
       "id": "onlymykazari-auto-brightness",
@@ -65,7 +64,7 @@
       "ported_files": [
         "overlay/usr/local/sbin/caihong-auto-brightness-opt"
       ],
-      "notes": "Plasma 6 PowerDevil + iio-sensor-proxy is the single active backlight controller by default. Optional script is disabled by default, unit-tested with fake sensors (clamps, hysteresis, manual pause, missing sensor, screen-off guard)."
+      "notes": "Only PowerDevil is intended to manage the backlight. Automatic brightness and sensor support are unverified. Optional controller is a test fixture only."
     },
     {
       "id": "osilvfe-caihong-toolbox",
@@ -73,27 +72,22 @@
       "commit": "8ff9b1dd9c3ef19d7d3dbf18e652a355fe870a31",
       "license": "UNSPECIFIED (no LICENSE file in repo root and no license field in pyproject.toml)",
       "decision": "compatibility_report_only_not_packaged",
-      "ubuntu_resolute_dep_check": {
-        "python3": ">=3.11 satisfied (Ubuntu 26.04 ships Python 3.12+)",
-        "python3-pyside6.qtwidgets": "6.10.2-6ubuntu1 (>=6.8 satisfied)",
-        "python3-gi": "3.56.2-1 (>=3.46 satisfied)"
-      },
-      "notes": "Dependencies are available in Ubuntu 26.04 resolute arm64, but upstream repository lacks an explicit redistribution license; therefore NOT packaged or redistributed in default or optional debs."
+      "notes": "Not redistributed. PySide6, PyGObject and upstream licensing need separate verification."
     },
     {
       "id": "onlymykazari-linux-deep-sleep-pr1",
       "repo": "https://github.com/onlymykazari/linux",
       "pr": "https://github.com/onlymykazari/linux/pull/1",
       "reference_head": "b941d2ef3df3a98552334fba3299492753cdf523",
-      "merged_commits": [
-        "c4d89a0b71 (mailbox: qcom-ipcc: mask non-wakeup child IRQs on suspend)",
-        "4456ece31d (rpmsg: glink: smem: make interrupt wakeup-capable and drain RX on resume)",
-        "846e73261b (power: supply: qcom-battmgr: refresh supplies on system resume)",
-        "0004501828 (power: supply: sc8547: avoid logging idle PPS cancellations)"
-      ],
       "license": "GPL-2.0-only",
       "decision": "isolated_experiment_deferred_not_in_default_kernels",
-      "notes": "Not merged into default control/candidate kernels to preserve R3 kernel reuse and prevent regressions. Short-press screen-off (PowerDevil lock+DPMS) does NOT depend on deep sleep."
+      "notes": "Not merged into default control/candidate kernels to preserve R3 kernel reuse and prevent regressions. Short-press screen-off (PowerDevil lock+DPMS) does NOT depend on deep sleep.",
+      "reference_branch_commits": [
+        "4f9d1e8fe3eb70d921a48889196f06c500813e06",
+        "9d83165022ac4670b87845c560f3059f2f9e8857",
+        "e38d48bee3f41aa1b678585a9ddb7acbd7d6aea9",
+        "b941d2ef3df3a98552334fba3299492753cdf523"
+      ]
     }
   ]
 }

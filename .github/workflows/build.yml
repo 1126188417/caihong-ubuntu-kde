@@ -387,10 +387,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 qemu-system-arm qemu-user-static zstd xz-utils
+            android-sdk-libsparse-utils binutils cpio device-tree-compiler e2fsprogs file git python3 kmod qemu-system-arm qemu-user-static zstd xz-utils
 
       - name: Run offline verification suite
         id: run_verify
+        env:
+          R8_EXPECT_ZRAM: ${{ inputs.enable_zram_default || 'true' }}
         run: |
           chmod +x scripts/verify.sh scripts/*.py trial-usb/*.sh
           ./scripts/verify.sh \
