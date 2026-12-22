@@ -309,6 +309,7 @@ jobs:
   verify:
     name: Independent Offline Verification
     needs: [preflight, assemble]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.assemble.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
