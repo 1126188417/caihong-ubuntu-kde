@@ -160,12 +160,49 @@ def _prepare_vm_initramfs(
         if not staged_vm_modules:
             raise RuntimeError(f"Expected modular VM drivers {modular_vm_drivers} for {vm_krel} but staged 0 .ko files")
         (dst_mod_root / "modules.dep").write_text("\n".join(norm_dep_lines) + "\n", encoding="utf-8")
+        for meta_name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+            if (vm_modules_root / meta_name).is_file():
+                shutil.copy2(vm_modules_root / meta_name, dst_mod_root / meta_name)
+        # Generate binary indexes (modules.dep.bin etc.) required by kmod modprobe in the initramfs
+        subprocess.run([_find_bin("depmod"), "-b", str(ir_dir), vm_krel], check=True, capture_output=True)
+        if not (dst_mod_root / "modules.dep.bin").is_file():
+            raise RuntimeError(f"depmod failed to produce {dst_mod_root / 'modules.dep.bin'}")
         mod_list_p = ir_dir / "etc/trial-initramfs-modules.list"
         existing = [ln.strip() for ln in mod_list_p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")] if mod_list_p.is_file() else []
         for m in modular_vm_drivers:
             if m not in existing:
                 existing.append(m)
         mod_list_p.write_text("\n".join(existing) + "\n", encoding="utf-8")
+
+    # Detect actual modprobe implementation inside the initramfs (kmod vs BusyBox)
+    mp_path = ir_dir / "sbin/modprobe"
+    if mp_path.is_symlink() and "busybox" in os.readlink(mp_path):
+        modprobe_impl = f"busybox_symlink:{os.readlink(mp_path)}"
+    elif mp_path.is_file():
+        modprobe_impl = "kmod_elf"
+    else:
+        modprobe_impl = "missing"
+
+    def _run_modprobe_dry_run(root_dir: Path) -> Dict[str, List[str]]:
+        """Read-only modprobe dry-run (--show-depends -n) against isolated module dir; never loads host modules."""
+        out: Dict[str, List[str]] = {}
+        mp_bin = _find_bin("modprobe")
+        for m in modular_vm_drivers:
+            proc = subprocess.run(
+                [mp_bin, "-n", "--show-depends", "-d", str(root_dir), "-S", vm_krel, m],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                raise RuntimeError(
+                    f"modprobe dry-run failed for '{m}' in {root_dir} (rc={proc.returncode}): "
+                    f"stdout={proc.stdout.strip()} stderr={proc.stderr.strip()}"
+                )
+            out[m] = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        return out
+
+    pre_pack_dry_run = _run_modprobe_dry_run(ir_dir) if modular_vm_drivers else {}
 
     # Repack VM-only initramfs (zstd)
     out_raw = tmp / "vm-ir-out.cpio"
@@ -175,11 +212,24 @@ def _prepare_vm_initramfs(
         subprocess.run([_find_bin("cpio"), "-o", "-H", "newc", "--quiet"], input=sorted_list.encode("utf-8"), stdout=fh_out, cwd=str(ir_dir), check=True)
     subprocess.run([_find_bin("zstd"), "-T0", "-3", "-f", str(out_raw), "-o", str(out_cpio_zst)], check=True, capture_output=True)
 
+    # Re-unpack into fresh isolated directory and verify modprobe dry-run post-repack
+    verify_dir = tmp / "vm-ir-post-verify"
+    verify_dir.mkdir(parents=True, exist_ok=True)
+    verify_raw = tmp / "vm-ir-post-verify.cpio"
+    subprocess.run([_find_bin("zstd"), "-dc", str(out_cpio_zst), "-o", str(verify_raw)], check=True, capture_output=True)
+    with verify_raw.open("rb") as fh:
+        subprocess.run([_find_bin("cpio"), "-id", "--no-absolute-filenames"], stdin=fh, cwd=str(verify_dir), check=True, capture_output=True)
+    post_repack_dry_run = _run_modprobe_dry_run(verify_dir) if modular_vm_drivers else {}
+
     return {
+        "initramfs_modprobe_impl": modprobe_impl,
         "vm_kernel_release": vm_krel,
         "vm_modular_drivers_added": modular_vm_drivers,
         "vm_staged_ko_count": len(staged_vm_modules),
         "vm_staged_kos": staged_vm_modules,
+        "modules_dep_bin_present": (verify_dir / "lib/modules" / vm_krel / "modules.dep.bin").is_file(),
+        "pre_pack_modprobe_dry_run": pre_pack_dry_run,
+        "post_repack_modprobe_dry_run": post_repack_dry_run,
     }
 
 
@@ -423,7 +473,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     vm_mod_root = cand
                     if not (cand / "modules.dep").is_file():
                         depmod_bin = _find_bin("depmod")
-                        base_dir = cand.parent.parent.parent
+                        base_dir = cand.parent.parent.parent  # m_ex (or m_ex/usr)
                         subprocess.run([depmod_bin, "-b", str(base_dir), vm_krel], check=True, capture_output=True)
                     break
             for cfg in m_ex.rglob("config-*"):

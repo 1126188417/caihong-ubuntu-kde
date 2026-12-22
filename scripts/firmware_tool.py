@@ -749,6 +749,16 @@ def _extract_adsp_module_closure(
     for meta_name in ("modules.order", "modules.builtin", "modules.builtin.modinfo", "modules.alias"):
         if (mod_src_root / meta_name).is_file():
             shutil.copy2(mod_src_root / meta_name, ir_mod_root / meta_name)
+    # Regenerate kmod binary indexes (modules.dep.bin etc.) so kmod modprobe in the initramfs can resolve the closure
+    depmod_bin = shutil.which("depmod") or ("/usr/sbin/depmod" if Path("/usr/sbin/depmod").is_file() else "/sbin/depmod" if Path("/sbin/depmod").is_file() else None)
+    depmod_ran = False
+    if depmod_bin:
+        dep_proc = subprocess.run([depmod_bin, "-b", str(ir_stage), krel], capture_output=True, text=True, check=False)
+        depmod_ran = (dep_proc.returncode == 0 and (ir_mod_root / "modules.dep.bin").is_file())
+    if not depmod_ran:
+        for bin_meta in ("modules.dep.bin", "modules.alias.bin", "modules.symbols.bin"):
+            if (mod_src_root / bin_meta).is_file() and not (ir_mod_root / bin_meta).is_file():
+                shutil.copy2(mod_src_root / bin_meta, ir_mod_root / bin_meta)
 
     mod_list_p = ir_stage / "etc/trial-initramfs-modules.list"
     existing = [ln.strip() for ln in mod_list_p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")] if mod_list_p.is_file() else []
@@ -763,6 +773,8 @@ def _extract_adsp_module_closure(
         "kernel_release": krel,
         "closure_count": len(closure),
         "closure": closure,
+        "depmod_regenerated": depmod_ran,
+        "modules_dep_bin_present": (ir_mod_root / "modules.dep.bin").is_file(),
     }
 
 
