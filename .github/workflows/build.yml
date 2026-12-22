@@ -20,7 +20,7 @@ on:
           - 'true'
           - 'false'
       reuse_run_id:
-        description: 'Optional: Actions Run ID to reuse kernel/rootfs artifacts (auto-uses verified 50947960403 if inputs match)'
+        description: 'Kernel reuse only. Blank = auto. Only verified run 50947960403 is eligible.'
         required: false
         default: ''
         type: string
@@ -64,6 +64,7 @@ jobs:
       - name: Determine artifact reuse eligibility
         id: reuse_check
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_REUSE: ${{ inputs.reuse_run_id }}
           FORCE_FULL: ${{ inputs.force_full_build || 'false' }}
         run: |
@@ -81,19 +82,59 @@ jobs:
           PYEOF
           )"
           echo "inputs_sha256=$ACTUAL_FP" >> "$GITHUB_OUTPUT"
-          if [[ "$FORCE_FULL" == "true" ]]; then
-            echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
-            echo "[reuse] force_full_build=true -> full kernel+rootfs rebuild"
-          elif [[ -n "$INPUT_REUSE" ]]; then
-            echo "reuse_run_id=$INPUT_REUSE" >> "$GITHUB_OUTPUT"
-            echo "[reuse] Explicit reuse_run_id=$INPUT_REUSE"
-          elif [[ "$ACTUAL_FP" == "$VERIFIED_BASELINE_INPUTS_SHA256" ]]; then
-            echo "reuse_run_id=$VERIFIED_BASELINE_RUN_ID" >> "$GITHUB_OUTPUT"
-            echo "[reuse] Kernel+rootfs inputs match verified Run #$VERIFIED_BASELINE_RUN_ID ($VERIFIED_BASELINE_COMMIT) -> reusing kernel-control, kernel-candidate, rootfs-base"
-          else
-            echo "reuse_run_id=" >> "$GITHUB_OUTPUT"
-            echo "[reuse] Kernel+rootfs inputs changed ($ACTUAL_FP != $VERIFIED_BASELINE_INPUTS_SHA256) -> full rebuild"
-          fi
+          # The legacy FP above is diagnostic only. R8 always builds a fresh root.
+          python3 - <<'PYREUSE'
+          import json, os, subprocess
+          from pathlib import Path
+
+          pins = {
+              "sources.lock": "514a4f3f83d27d2ae186d249301677fc56891d5c",
+              "scripts/kernel.sh": "f1a0442a12ff39a3ae697ad79aace6b0c526439f",
+              "patches": "5283d86e16d1b50aad85850979a246222696d607",
+          }
+          artifacts = {
+              "kernel-control": (17503201756, "sha256:e88732b8628e430c28d152c9d2c9b899b66d15b9e77f8dd4a6bdf98a384db9fa"),
+              "kernel-candidate": (17504181017, "sha256:2b8e7e1786f814781bf872fc1c8eda7aba9c4484e000194d05140fde017e1574"),
+          }
+          def read(*cmd):
+              return subprocess.check_output(cmd, text=True, timeout=30).strip()
+
+          def decide():
+              env = os.environ
+              rid = env["VERIFIED_BASELINE_RUN_ID"]
+              repo = env["GITHUB_REPOSITORY"]
+              if env["FORCE_FULL"] != "false":
+                  return "", "force full build"
+              if repo != "1126188417/caihong-ubuntu-kde" or rid != "50947960403":
+                  return "", "unknown repository or baseline"
+              if env.get("INPUT_REUSE", "") not in ("", rid):
+                  return "", "unapproved run ID"
+              for path, obj in pins.items():
+                  if read("git", "rev-parse", "HEAD:" + path) != obj:
+                      return "", "kernel input changed: " + path
+              url = "repos/" + repo + "/actions/runs/" + rid
+              run = json.loads(read("gh", "api", url))
+              if (str(run["id"]) != rid or run["head_sha"] != env["VERIFIED_BASELINE_COMMIT"]
+                      or run["status"] != "completed" or run["conclusion"] != "success"):
+                  return "", "baseline run mismatch"
+              items = json.loads(read("gh", "api", url + "/artifacts?per_page=100"))["artifacts"]
+              for name, pin in artifacts.items():
+                  matches = [a for a in items if a["name"] == name]
+                  if len(matches) != 1:
+                      return "", "missing or duplicate " + name
+                  a = matches[0]
+                  if a["expired"] is not False or (a["id"], a["digest"]) != pin:
+                      return "", "expired or changed " + name
+              return rid, "verified R3 kernels only"
+
+          try:
+              chosen, reason = decide()
+          except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
+              chosen, reason = "", "metadata unavailable: " + type(exc).__name__
+          print("[reuse]", reason, "| fresh rootfs")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              print("reuse_run_id=" + chosen, file=out)
+          PYREUSE
 
       - name: Install GPG verification keyring & test tools
         run: |
@@ -192,7 +233,6 @@ jobs:
   rootfs-base:
     name: RootFS Base (Ubuntu 26.04 ARM64 + KDE 6.6)
     needs: preflight
-    if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -225,7 +265,7 @@ jobs:
   assemble:
     name: Assemble Candidate Install Bundle
     needs: [preflight, kernel-control, kernel-candidate, rootfs-base]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.rootfs-base.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -249,7 +289,6 @@ jobs:
           path: in/kernel-control
 
       - name: Download rootfs-base (current run)
-        if: ${{ needs.preflight.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rootfs-base
@@ -273,14 +312,18 @@ jobs:
           run-id: ${{ needs.preflight.outputs.reuse_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download rootfs-base (reused run)
-        if: ${{ needs.preflight.outputs.reuse_run_id != '' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rootfs-base
-          path: in/rootfs-base
-          run-id: ${{ needs.preflight.outputs.reuse_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify downloaded kernel artifacts (SHA256SUMS & KERNEL_RELEASE)
+        run: |
+          set -euo pipefail
+          for kdir in in/kernel-control in/kernel-candidate; do
+            echo "[verify-download] Checking $kdir/SHA256SUMS..."
+            test -f "$kdir/SHA256SUMS"
+            (cd "$kdir" && sha256sum -c SHA256SUMS)
+            test -s "$kdir/KERNEL_RELEASE"
+            echo "[verify-download] $kdir KERNEL_RELEASE=$(cat "$kdir/KERNEL_RELEASE")"
+          done
+          grep -q "caihong-control" in/kernel-control/KERNEL_RELEASE
+          grep -q "caihong-candidate" in/kernel-candidate/KERNEL_RELEASE
 
       - name: Install image packing & DTB/initramfs tools
         run: |
