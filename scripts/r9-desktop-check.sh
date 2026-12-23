@@ -2,7 +2,11 @@
 # Native ARM64 test only. Never start services or create accounts on the runner.
 set -euo pipefail
 if [[ "${1:-}" == "--guest" ]]; then
-  [[ -f /run/systemd/container && "$(cat /run/systemd/container)" == systemd-nspawn && -e /r9-disposable ]] || exit 23
+  echo "R9 guest pid=$$ container=${container:-unknown} detection=$(systemd-detect-virt --container || true)"
+  [[ -f /r9-disposable && $$ -eq 2 && "${container:-}" == systemd-nspawn ]] || exit 23
+  stat -c '%a %u:%g %n' / /usr /etc /etc/dbus-1 /run
+  getent passwd messagebus
+  ls -ld /usr/bin/dbus-* /etc/machine-id /usr/bin/kwin*
   export LC_ALL=C
   dbus-uuidgen --ensure=/etc/machine-id
   mkdir -p /run/dbus

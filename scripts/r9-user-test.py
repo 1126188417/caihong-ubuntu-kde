@@ -5,7 +5,7 @@ import pwd
 import secrets
 import subprocess
 
-if not Path("/r9-disposable").is_file() or Path("/run/systemd/container").read_text().strip() != "systemd-nspawn":
+if not Path("/r9-disposable").is_file() or os.environ.get("container") != "systemd-nspawn" or os.getppid() != 2:
     raise SystemExit("Disposable test container required")
 if os.geteuid() != 0:
     raise SystemExit("Run via the desktop test harness")
