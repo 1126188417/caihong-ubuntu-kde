@@ -26,7 +26,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 PKGS=(
   apt ubuntu-keyring kmod python3 systemd systemd-sysv systemd-oomd dbus dbus-daemon dbus-user-session dbus-bin dbus-broker udev polkitd sudo ca-certificates locales tzdata
   network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber alsa-ucm-conf
-  iio-sensor-proxy
+  iio-sensor-proxy upower
   libgl1-mesa-dri mesa-vulkan-drivers
   plasma-desktop plasma-workspace plasma-session-wayland kwin-wayland
   breeze breeze-icon-theme yaru-theme-icon
