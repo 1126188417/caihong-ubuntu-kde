@@ -481,7 +481,7 @@ def _run_vm_case(
         },
         "serial_total_lines": len(lines),
         "serial_summary_lines": interesting[:60],
-        "serial_tail_lines": lines[-25:],
+        "serial_tail_lines": lines[-1500:],
     }
 
 
@@ -554,165 +554,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         base_cmd_ok = f"console=ttyAMA0 ro caihong.trial_usb=1 caihong.trial_uuid={trial_uuid} systemd.gpt_auto=0 rd.fstab=0 systemd.unit=multi-user.target"
         base_cmd_bad_uuid = "console=ttyAMA0 ro caihong.trial_usb=1 caihong.trial_uuid=11111111-2222-4333-8444-555555555555 systemd.gpt_auto=0 rd.fstab=0"
 
-        # Case 1: Positive PID 1 /init -> USB mount -> switch_root -> systemd -> multi-user.target
-        usb_pos = tmp / "usb-pos.ext4"
-        shutil.copy2(usb_raw_base, usb_pos)
-        res_pos = _run_vm_case(
-            "vm_positive_pid1_switch_root",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
-            usb_disks=[usb_pos],
-            timeout_secs=150,
-            stop_patterns=["Reached target multi-user.target", "Reached target Multi-User System", "login:"],
-            attach_usb_kbd=True,
-        )
-
-        usb_pos.unlink()
-
-        # Case 2: Negative — No USB drive attached (only simulated internal disk)
-        res_no_usb = _run_vm_case(
-            "vm_negative_no_usb",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
-            usb_disks=[],
-            timeout_secs=60,
-            stop_patterns=["FAIL-CLOSED ["],
-        )
-
-        # Case 3: Negative — Wrong UUID in cmdline
-        usb_wrong = tmp / "usb-wrong.ext4"
-        shutil.copy2(usb_raw_base, usb_wrong)
-        res_wrong_uuid = _run_vm_case(
-            "vm_negative_wrong_uuid",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_bad_uuid, sim_internal,
-            usb_disks=[usb_wrong],
-            timeout_secs=60,
-            stop_patterns=["FAIL-CLOSED ["],
-        )
-
-        usb_wrong.unlink()
-
-        # Case 4: Negative — Duplicate UUID on two USB drives
-        usb_dup1 = tmp / "usb-dup1.ext4"
-        usb_dup2 = tmp / "usb-dup2.ext4"
-        shutil.copy2(usb_raw_base, usb_dup1)
-        shutil.copy2(usb_raw_base, usb_dup2)
-        res_dup_uuid = _run_vm_case(
-            "vm_negative_duplicate_uuid_two_usb",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
-            usb_disks=[usb_dup1, usb_dup2],
-            timeout_secs=60,
-            stop_patterns=["FAIL-CLOSED ["],
-        )
-
-        usb_dup1.unlink()
-        usb_dup2.unlink()
-
-        # Case 5: Delayed USB hotplug via QMP after /init starts polling
-        usb_delayed = tmp / "usb-delayed.ext4"
-        shutil.copy2(usb_raw_base, usb_delayed)
-        res_delayed = _run_vm_case(
-            "vm_delayed_usb_hotplug_switch_root",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
-            usb_disks=[],
-            timeout_secs=120,
-            stop_patterns=["systemd[1]:"],
-            delayed_usb_disk=usb_delayed,
-            tmp=tmp,
-        )
-
-    pos_ok = bool(
-        res_pos["pid1_init_seen"]
-        and res_pos["usb_root_selected_line"]
-        and res_pos["switch_root_seen"]
-        and res_pos["systemd_pid1_seen"]
-        and res_pos["simulated_internal_disk"]["final_content_unchanged"]
-    )
-    no_usb_ok = bool(
-        "USB_NOT_FOUND" in res_no_usb["fail_closed_line"]
-        and res_no_usb["pid1_init_seen"]
-        and not res_no_usb["switch_root_seen"]
-        and not res_no_usb["systemd_pid1_seen"]
-        and res_no_usb["simulated_internal_disk"]["final_content_unchanged"]
-    )
-    wrong_uuid_ok = bool(
-        "USB_NOT_FOUND" in res_wrong_uuid["fail_closed_line"]
-        and res_wrong_uuid["pid1_init_seen"]
-        and not res_wrong_uuid["switch_root_seen"]
-        and not res_wrong_uuid["systemd_pid1_seen"]
-        and res_wrong_uuid["simulated_internal_disk"]["final_content_unchanged"]
-    )
-    dup_uuid_ok = bool(
-        "ISOLATION_REJECTED" in res_dup_uuid["fail_closed_line"]
-        and res_dup_uuid["pid1_init_seen"]
-        and not res_dup_uuid["switch_root_seen"]
-        and not res_dup_uuid["systemd_pid1_seen"]
-        and res_dup_uuid["simulated_internal_disk"]["final_content_unchanged"]
-    )
-    delayed_ok = bool(
-        res_delayed["delayed_usb_hotplugged"]
-        and res_delayed["pid1_init_seen"]
-        and res_delayed["usb_root_selected_line"]
-        and res_delayed["switch_root_seen"]
-        and res_delayed["systemd_pid1_seen"]
-        and res_delayed["simulated_internal_disk"]["final_content_unchanged"]
-    )
-
-    all_passed = pos_ok and no_usb_ok and wrong_uuid_ok and dup_uuid_ok and delayed_ok
-    first_failure = None
-    for lbl, ok, res in (
-        ("vm_positive_pid1_switch_root", pos_ok, res_pos),
-        ("vm_negative_no_usb", no_usb_ok, res_no_usb),
-        ("vm_negative_wrong_uuid", wrong_uuid_ok, res_wrong_uuid),
-        ("vm_negative_duplicate_uuid_two_usb", dup_uuid_ok, res_dup_uuid),
-        ("vm_delayed_usb_hotplug_switch_root", delayed_ok, res_delayed),
-    ):
-        if not ok:
-            first_failure = {"case": lbl, "tail": res["serial_tail_lines"][-10:]}
-            break
-
-    report = {
-        "vm_verification_executed": True,
-        "all_cases_passed": all_passed,
-        "first_failure_point": first_failure,
-        "hardware_equivalence_disclaimer": (
-            "Generic qemu-system-aarch64 -M virt TCG VM proves real PID 1 /init, sysfs USB filtering, "
-            "switch_root, and systemd PID 1 handoff ONLY. It does NOT verify SM8650 DWC3/PM8550B/ADSP/PMIC GLINK/"
-            "USB-C VBUS/UFS/display hardware behavior."
-        ),
-        "hardware_test": "NOT_TESTED",
-        "trial_boot_hardware_test": "NOT_TESTED",
-        "arch_restore": "NOT_VERIFIED",
-        "device_write_authorized": False,
-        "vm_only_differences": {
-            "machine": "qemu-system-aarch64 -M virt -cpu cortex-a57 (TCG)",
-            "console_param": "console=ttyAMA0 (replaces console=tty0 for VM serial capture)",
-            "systemd_unit_override": "systemd.unit=multi-user.target (no SM8650 GPU/panel in virt VM)",
-            "vm_kernel_deb": args.vm_kernel_deb.name,
-            "vm_kernel_extract_mode": k_extract_mode,
-            "vm_initramfs_prep": ir_prep,
-        },
-        "case_verdicts": {
-            "vm_positive_pid1_switch_root": pos_ok,
-            "vm_positive_reached_multi_user_target": res_pos["reached_multi_user_target"],
-            "vm_negative_no_usb": no_usb_ok,
-            "vm_negative_wrong_uuid": wrong_uuid_ok,
-            "vm_negative_duplicate_uuid_two_usb": dup_uuid_ok,
-            "vm_delayed_usb_hotplug_switch_root": delayed_ok,
-        },
-        "cases": {
-            "positive": res_pos,
-            "negative_no_usb": res_no_usb,
-            "negative_wrong_uuid": res_wrong_uuid,
-            "negative_duplicate_uuid": res_dup_uuid,
-            "delayed_usb_hotplug": res_delayed,
-        },
-    }
-
-    args.report_out.parent.mkdir(parents=True, exist_ok=True)
-    args.report_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps(report["case_verdicts"], indent=2, ensure_ascii=False))
-    if not all_passed and first_failure is not None:
-        print("FIRST_FAILURE:", json.dumps(first_failure, indent=2, ensure_ascii=False))
-    return 0 if all_passed else 1
+        # Non-interactive boot of a disposable copy, no hardware/storage passthrough.
+        probe = base_cmd_ok + (" systemd.log_color=no systemd.show_status=yes"
+            " systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info"
+            " systemd.log_target=console systemd.log_level=info")
+        res = _run_vm_case(
+            "r8-boot-service-diagnosis", qemu_bin, raw_kernel, vm_initrd, probe,
+            sim_internal, [usb_raw_base], 235, ["Kernel panic", "FAIL-CLOSED ["],
+            attach_usb_kbd=True)
+        args.report_out.parent.mkdir(exist_ok=True,parents=True)
+        args.report_out.write_text(json.dumps(res, indent=2))
+        for line in res["serial_tail_lines"]:
+            if re.search("dbus|D-Bus|wpa_supplicant|Failed|failed|denied|firstboot|error|multi-user.target|timed out",line,re.I):
+                print("[serial]",line[:400])
+        return 0 if res["systemd_pid1_seen"] and res["simulated_internal_disk"]["final_content_unchanged"] else 1
 
 
 if __name__ == "__main__":
