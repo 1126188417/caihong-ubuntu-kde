@@ -19,6 +19,21 @@ with tempfile.TemporaryDirectory() as name:
     stage = root / "kernel"
     stage.mkdir()
     sp.run(["tar", "--zstd", "-xf", candidate / "modules.tar.zst", "-C", stage], check=True)
+    # Cross-check against the release's USB filesystem via read-only debugfs.
+    img = root / "trial.ext4"
+    sp.run(["zstd", "-d", bundle / "trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst", "-o", img], check=True)
+    usb = root / "usb"
+    (usb / "lib/modules").mkdir(parents=True)
+    sp.run(["debugfs", "-R", "rdump /usr/lib/modules/" + krel + " " + str(usb / "lib/modules"), img], check=True)
+    relbase = Path("lib/modules") / krel
+    for mod in ["zram", "qcom_q6v5_pas"]:
+        out = sp.check_output(["modprobe", "--show-depends", "-d", usb, "-S", krel, mod], text=True)
+        modules = [Path(line.split()[1]) for line in out.splitlines() if line.startswith("insmod ")]
+        print("R9_USB_ROOT_PLAN", mod, [k.name for k in modules], flush=True)
+        assert modules and any(k.name.split(".ko")[0] == mod for k in modules)
+        for module in modules:
+            assert ft.sha256_file(module) == ft.sha256_file(stage / module.relative_to(usb))
+    print("R9_USB_MODULE_BYTES=PASS", flush=True)
     hashes = {}
     source = root / "fake"
     for item in ft.EARLY_ADSP_FW_RELS:
@@ -27,7 +42,7 @@ with tempfile.TemporaryDirectory() as name:
         dest.write_bytes(("SYNTHETIC-TEST-ONLY-" + item).encode() * 64)
         hashes[item] = ft.sha256_file(dest)
     result = ft._stage_early_adsp_firmware_in_trial_boot(trial, source, hashes,
-        bundle / "tools/mkbootimg", root / "temp", rootfs_stage=stage, krel=krel)
+        bundle / "tools/mkbootimg", root / "temp", rootfs_stage=usb, krel=krel)
     mods = result["adsp_module_closure"]
     print(json.dumps(mods), flush=True)
     assert mods["extracted"] and mods["depmod_regenerated"]
