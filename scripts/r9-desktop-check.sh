@@ -25,7 +25,7 @@ if [[ "${1:-}" == "--guest" ]]; then
   cd /home/r9guest
   exec runuser -u r9guest -- env -i HOME=/home/r9guest USER=r9guest LOGNAME=r9guest \
       LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/"$uid" \
-      XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_SESSION_VERSION=6 KDE_FULL_SESSION=true \
+      XDG_SESSION_TYPE=wayland \
       LIBGL_ALWAYS_SOFTWARE=1 QT_QUICK_BACKEND=software KWIN_COMPOSE=Q \
       dbus-run-session -- bash /r9-check.sh --session
 fi
@@ -49,9 +49,29 @@ if [[ "${1:-}" == "--session" ]]; then
   done
   test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
   export QT_QPA_PLATFORM=wayland
-  dbus-update-activation-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+  export XDG_CURRENT_DESKTOP=KDE KDE_SESSION_VERSION=6 KDE_FULL_SESSION=true
+  dbus-update-activation-environment KDE_SESSION_VERSION KDE_FULL_SESSION WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+  cat /usr/share/sddm/themes/breeze/SessionButton.qml
+  ls -la /usr/share/wayland-sessions/
+  cp -r /usr/share/sddm/themes/breeze /tmp/test-breeze
+  python3 - <<'PY2'
+from pathlib import Path
+p=Path('/tmp/test-breeze/Main.qml')
+s=p.read_text()
+i=s.rindex('}')
+p.write_text(s[:i]+"""
+    Timer {
+        running: true
+        interval: 3500
+        onTriggered: {
+           console.log("R9_SESSION_LAST", sessionModel.lastIndex)
+           console.log("R9_SESSION_ROWS", sessionModel.rowCount())
+        }
+    }
+"""+s[i:])
+PY2
   greeter=$(command -v sddm-greeter-qt6 || command -v sddm-greeter)
-  QT_QPA_PLATFORM=wayland "$greeter" --test-mode --theme /usr/share/sddm/themes/breeze >/tmp/r9-greeter.log 2>&1 &
+  QT_QPA_PLATFORM=wayland "$greeter" --test-mode --theme /tmp/test-breeze >/tmp/r9-greeter.log 2>&1 &
   pid=$!
   sleep 8
   tail -25 /tmp/r9-greeter.log
