@@ -141,10 +141,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gpgv ubuntu-keyring device-tree-compiler e2fsprogs zstd android-sdk-libsparse-utils cpio binutils
 
-      - name: Run preflight checks & unit tests
+      - name: Check pinned sources and verify Ubuntu archive signatures
         run: |
           chmod +x scripts/*.sh scripts/*.py trial-usb/*.sh overlay/usr/local/bin/* overlay/usr/local/sbin/*
           ./scripts/preflight.sh
+
+      - name: Run unit tests
+        timeout-minutes: 4
+        run: |
+          set -o pipefail
           python3 -m unittest discover -s tests -v 2>&1 | tee out/preflight/unit-tests.txt
 
       - name: Upload preflight report
