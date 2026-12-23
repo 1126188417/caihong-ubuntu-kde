@@ -8,7 +8,7 @@ if [[ "${1:-}" == "--guest" ]]; then
   getent passwd messagebus
   ls -ld /usr/bin/dbus-* /etc/machine-id /usr/bin/kwin*
   export LC_ALL=C
-  dbus-uuidgen --ensure=/etc/machine-id
+  if [[ ! -s /etc/machine-id ]]; then dbus-uuidgen > /etc/machine-id; fi
   mkdir -p /run/dbus
   dbus-daemon --system --fork --nopidfile
   busctl --system --no-pager list >/dev/null
