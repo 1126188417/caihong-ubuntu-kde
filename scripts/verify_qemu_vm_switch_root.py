@@ -303,7 +303,7 @@ def _run_vm_case(
     cmd = [
         qemu_bin,
         "-machine", "virt",
-        "-cpu", "cortex-a57",
+        "-cpu", "max",
         "-smp", "2",
         "-m", "1536",
         "-nographic",
@@ -557,7 +557,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Non-interactive boot of a disposable copy, no hardware/storage passthrough.
         probe = base_cmd_ok + (" systemd.log_color=no systemd.show_status=yes"
             " systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info"
-            " systemd.log_target=console systemd.log_level=info")
+            " systemd.log_level=info")
         res = _run_vm_case(
             "r8-boot-service-diagnosis", qemu_bin, raw_kernel, vm_initrd, probe,
             sim_internal, [usb_raw_base], 235, ["Kernel panic", "FAIL-CLOSED ["],
@@ -565,9 +565,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.report_out.parent.mkdir(exist_ok=True,parents=True)
         args.report_out.write_text(json.dumps(res, indent=2))
         for line in res["serial_tail_lines"]:
-            if re.search("dbus|D-Bus|wpa_supplicant|Failed|failed|denied|firstboot|error|multi-user.target|timed out",line,re.I):
+            if re.search("started |dbus|D-Bus|wpa_supplicant|Failed|failed|denied|firstboot|error|multi-user.target|timed out",line,re.I):
                 print("[serial]",line[:400])
-        return 0 if res["systemd_pid1_seen"] and res["simulated_internal_disk"]["final_content_unchanged"] else 1
+        seen = "\n".join(res["serial_tail_lines"])
+        return 0 if (res["systemd_pid1_seen"] and res["simulated_internal_disk"]["final_content_unchanged"]
+                     and "Started dbus.service" in seen and "Started wpa_supplicant.service" in seen
+                     and "stack smashing detected" not in seen) else 1
 
 
 if __name__ == "__main__":

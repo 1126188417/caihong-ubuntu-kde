@@ -1,4 +1,4 @@
-name: R9 isolated ARM64 desktop check
+name: R9 isolated R8 service diagnosis
 on:
   push:
     branches: [lab/ubuntu-2604-kde-r9]
@@ -7,7 +7,7 @@ permissions:
   actions: read
 jobs:
   inspect:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -16,11 +16,33 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           run-id: '51118100198'
-          name: rootfs-base
+          name: caihong-ubuntu-26.04-kde-DEV-INCOMPLETE
           path: in/bundle
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check isolated user creation and virtual KDE session
+      - name: Check input and prepare tools
         run: |
+          (cd in/bundle && sha256sum -c SHA256SUMS)
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends systemd-container zstd
-          bash scripts/r9-desktop-check.sh in/bundle
+          sudo apt-get install -y --no-install-recommends qemu-system-arm e2fsprogs zstd kmod cpio
+          grep -E '^(dbus|libdbus|wpasupplicant|sddm|kwin|plasma-workspace|systemd|network-manager)' in/bundle/packages.tsv
+      - name: Run isolated ARM64 full-system QEMU VM PID 1 switch_root verification
+        id: run_qemu_vm
+        run: |
+          mkdir -p /tmp/vm-kernel
+          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux-signed/linux-image-6.8.0-31-generic_6.8.0-31.31_arm64.deb" -o /tmp/vm-kernel/linux-image.deb
+          echo "7d0168a6ea0ebc7263fed3cce3dc45153ddd4e0e4a4b2737f74f0bd72cbaa292  /tmp/vm-kernel/linux-image.deb" | sha256sum -c -
+          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/main/l/linux/linux-modules-6.8.0-31-generic_6.8.0-31.31_arm64.deb" -o /tmp/vm-kernel/linux-modules.deb
+          echo "9586c56b4c20b61edad5c9d871ef9f83cd1a8575f2d31a589b7f110e60fe1016  /tmp/vm-kernel/linux-modules.deb" | sha256sum -c -
+          python3 scripts/verify_qemu_vm_switch_root.py \
+            --trial-dir in/bundle/trial-usb \
+            --vm-kernel-deb /tmp/vm-kernel/linux-image.deb \
+            --vm-modules-deb /tmp/vm-kernel/linux-modules.deb \
+            --report-out out/verify-report/qemu-vm-switch-root.json
+
+
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: R9-service-diagnostics
+          path: out/verify-report/
+          retention-days: 7
