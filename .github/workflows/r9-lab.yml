@@ -23,4 +23,4 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends systemd-container zstd
-          bash scripts/r9-sddm-lab.sh in/bundle
+          bash scripts/r9-desktop-check.sh in/bundle

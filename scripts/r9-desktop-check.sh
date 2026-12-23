@@ -4,6 +4,11 @@ set -euo pipefail
 if [[ "${1:-}" == "--guest" ]]; then
   echo "R9 guest pid=$$ container=${container:-unknown} detection=$(systemd-detect-virt --container || true)"
   [[ -f /r9-disposable && $$ -eq 2 && "${container:-}" == systemd-nspawn ]] || exit 23
+  test -x /usr/bin/startplasma-wayland
+  test -s /usr/share/sddm/themes/breeze/Main.qml
+  test -e /etc/systemd/system/display-manager.service
+  test "$(basename "$(readlink /etc/systemd/system/display-manager.service)")" = sddm.service
+  grep -qs '^TryExec=/usr/bin/startplasma-wayland$' /usr/share/wayland-sessions/*.desktop
   stat -c '%a %u:%g %n' / /usr /etc /etc/dbus-1 /run
   getent passwd messagebus
   ls -ld /usr/bin/dbus-* /etc/machine-id /usr/bin/kwin*
@@ -27,9 +32,14 @@ fi
 if [[ "${1:-}" == "--session" ]]; then
   [[ $(id -un) == r9guest && -f /r9-disposable ]] || exit 24
   trap 'for log in /tmp/r9-*.log; do test ! -f "$log" || tail -35 "$log"; done' EXIT
-  kwin_wayland --version
-  kwin_wayland --help | grep -E 'virtual|width|height|socket'
-  kwin_wayland --virtual --width 1280 --height 800 --socket wayland-r9 >/tmp/r9-kwin.log 2>&1 &
+  conf=/etc/sddm.conf.d/10-caihong-wayland.conf
+  grep -qx DisplayServer=wayland "$conf"
+  grep -qx Current=breeze "$conf"
+  command_line=$(sed -n 's/^CompositorCommand=//p' "$conf")
+  [[ "$command_line" == '/usr/bin/kwin_wayland --no-lockscreen --no-global-shortcuts' ]]
+  read -r -a compositor <<< "$command_line"
+  echo "R9_SDDM_WAYLAND=$command_line"
+  "${compositor[@]}" --virtual --width 1280 --height 800 --socket wayland-r9 >/tmp/r9-kwin.log 2>&1 &
   kwin=$!
   export WAYLAND_DISPLAY=wayland-r9
   for i in {1..45}; do
@@ -40,6 +50,17 @@ if [[ "${1:-}" == "--session" ]]; then
   test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
   export QT_QPA_PLATFORM=wayland
   dbus-update-activation-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+  greeter=$(command -v sddm-greeter-qt6 || command -v sddm-greeter)
+  QT_QPA_PLATFORM=wayland "$greeter" --test-mode --theme /usr/share/sddm/themes/breeze >/tmp/r9-greeter.log 2>&1 &
+  pid=$!
+  sleep 8
+  tail -25 /tmp/r9-greeter.log
+  kill -0 "$pid"
+  grep -q 'breeze/Main.qml' /tmp/r9-greeter.log
+  if grep -Ei 'failed to load|module .* is not installed|is unavailable|fallback theme|cannot load' /tmp/r9-greeter.log; then exit 28; fi
+  echo R9_BREEZE_TEST_PROCESS=ALIVE
+  kill "$pid"
+  wait "$pid" || true
   plasmashell --version
   plasmashell >/tmp/r9-plasma.log 2>&1 &
   shellpid=$!
@@ -54,6 +75,8 @@ if [[ "${1:-}" == "--session" ]]; then
   busctl --user --timeout=10s call org.kde.plasmashell /PlasmaShell org.freedesktop.DBus.Peer Ping
   busctl --user --timeout=15s call org.kde.ActivityManager /ActivityManager org.freedesktop.DBus.Peer Ping
   echo R9_ACTIVITY_MANAGER=PASS
+  busctl --user --timeout=15s call org.freedesktop.impl.portal.desktop.kde /org/freedesktop/portal/desktop org.freedesktop.DBus.Peer Ping
+  echo R9_KDE_PORTAL=PASS
   kscreen-doctor -j > /tmp/r9-outputs.json
   python3 - <<'PY'
 import json
@@ -71,6 +94,7 @@ base=$(realpath "${1:?rootfs artifact directory required}")
 scratch=$(mktemp -d "$RUNNER_TEMP/r9-session.XXXXXXXX")
 trap 'sudo rm -rf --one-file-system -- "$scratch"' EXIT
 sudo tar --xattrs --acls --numeric-owner --zstd -xf "$base/ubuntu-rootfs.tar.zst" -C "$scratch"
+sudo install -m 0644 scripts/r9-sddm.conf "$scratch/etc/sddm.conf.d/10-caihong-wayland.conf"
 sudo touch "$scratch/r9-disposable"
 sudo install -m 0755 "$0" "$scratch/r9-check.sh"
 sudo install -m 0644 scripts/r9-user-test.py "$scratch/r9-user-test.py"
