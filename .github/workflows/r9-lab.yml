@@ -1,4 +1,4 @@
-name: R9 synthetic early module check
+name: R9 isolated display manager diagnostics
 on:
   push:
     branches: [lab/ubuntu-2604-kde-r9]
@@ -15,22 +15,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          run-id: '51118100198'
-          name: caihong-ubuntu-26.04-kde-DEV-INCOMPLETE
+          run-id: '51231004039'
+          name: rootfs-base
           path: in/bundle
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          run-id: '50947960403'
-          name: kernel-candidate
-          path: in/kernel
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Rehearse early dependency resolution without loading modules
+      - name: Check isolated user creation and virtual KDE session
         run: |
-          (cd in/bundle && sha256sum -c SHA256SUMS)
-          (cd in/kernel && sha256sum -c SHA256SUMS)
-          source ./sources.lock
-          test "$(cat in/bundle/tools/mkbootimg/MKBOOTIMG_COMMIT)" = "$AOSP_MKBOOTIMG_COMMIT"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cpio kmod zstd
-          python3 scripts/r9-early-test.py
+          sudo apt-get install -y --no-install-recommends systemd-container zstd
+          bash scripts/r9-sddm-lab.sh in/bundle
