@@ -39,6 +39,7 @@ if [[ "${1:-}" == "--session" ]]; then
   done
   test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
   export QT_QPA_PLATFORM=wayland
+  dbus-update-activation-environment WAYLAND_DISPLAY QT_QPA_PLATFORM XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
   plasmashell --version
   plasmashell >/tmp/r9-plasma.log 2>&1 &
   shellpid=$!
@@ -51,6 +52,8 @@ if [[ "${1:-}" == "--session" ]]; then
   kill -0 "$kwin" "$shellpid"
   busctl --user --timeout=10s call org.kde.KWin /KWin org.freedesktop.DBus.Peer Ping
   busctl --user --timeout=10s call org.kde.plasmashell /PlasmaShell org.freedesktop.DBus.Peer Ping
+  busctl --user --timeout=15s call org.kde.ActivityManager /ActivityManager org.freedesktop.DBus.Peer Ping
+  echo R9_ACTIVITY_MANAGER=PASS
   kscreen-doctor -j > /tmp/r9-outputs.json
   python3 - <<'PY'
 import json
