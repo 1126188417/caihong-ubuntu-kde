@@ -3,11 +3,13 @@
 - **目标设备**：OnePlus Pad Pro 8GB（OPD2404 / `caihong` / SM8650）
 - **目标系统**：Ubuntu 26.04 LTS（`resolute`）ARM64 + KDE Plasma 6.6（Wayland）
 
-## R8 Enhanced · 2026-12-23
+## R9.1 · 2026-12-23
 
-[构建 #22](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51118100198) 通过 88 项测试、双根离线审计和 5 个通用 ARM64 VM 切根场景。详见 [R8 验证报告](RESULT-R8.md)。
+[构建 #25](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51234723964) 的 93 项测试、两套 ext4 审计和 5 个虚拟机场景通过。独立 ARM64 容器验证了首次建号、Breeze 登录主题加载、KWin 与 Plasma 响应。通用虚拟机启动了 D-Bus、NetworkManager 和 wpa_supplicant，仍有 zram 等待超时。详见 [R9 验证报告](RESULT-R9.md)。
 
-**暂不可上机。** 串口出现登录提示，但 D-Bus 和 wpa_supplicant 报错，未验证建号和 KDE 桌面。公开 initramfs 缺少早期 ADSP 固件和模块，平板 USB 主机供电链路与 Arch 恢复尚未验证。保留现有系统，不刷写或改槽。
+**保留 Arch，暂不启动或刷写。** 尚未验证真机图形登录、USB 主机供电、私有固件和恢复流程。可用 [只读检查脚本](scripts/caihong-r9-check.py) 在现有 Arch 上盘点文件，无需管理员权限。
+
+历史记录见 [R8 报告](RESULT-R8.md)。
 
 - **包交付状态**：`DEV-INCOMPLETE`（公开仓库不含专有闭源固件；本地严格 `--repack-bundle` 强制重打包前后双验包、试用 ext4 值级元数据比对、动态扩容与余量核验，并支持本地 `--inject-early-adsp-fw` 钩子）
 - **独立 USB 试用候选状态**：`OFFLINE_BOOT_CANDIDATE_NOT_HARDWARE_TESTED`（已标记 `UNRESOLVED_OFFLINE_HARDWARE_RISK`：单 USB-C 口外设切主机依赖 ADSP / `CONFIG_QCOM_Q6V5_PAS=m` + `adsp.mbn`/`adsp_dtb.mbn`）

@@ -4,11 +4,13 @@
 
 > **安全红线**：本仓库仅负责云端构建与离线验包，**禁止任何自动刷写、分区、切槽或覆盖现有 Arch 的脚本**。产物中的 `INSTALL-ONLY-DO-NOT-BOOT/boot-userdata-v2.img` 默认以 `rw` 挂载 `PARTLABEL=userdata`，**严禁作为试用镜像直接启动**。公开仓库禁止提交任何平板备份、专有闭源固件、单机校准、密钥或私人日志。
 
-## R8 Enhanced · 2026-12-23
+## R9.1 · 2026-12-23
 
-[构建 #22](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51118100198) 通过 88 项测试、双根离线审计和 5 个通用 ARM64 VM 切根场景。详见 [R8 验证报告](RESULT-R8.md)。
+[构建 #25](https://github.com/1126188417/caihong-ubuntu-kde/actions/runs/51234723964) 的 93 项测试、两套 ext4 审计和 5 个虚拟机场景通过。独立 ARM64 容器验证了首次建号、Breeze 登录主题加载、KWin 与 Plasma 响应。通用虚拟机启动了 D-Bus、NetworkManager 和 wpa_supplicant，仍有 zram 等待超时。详见 [R9 验证报告](RESULT-R9.md)。
 
-**暂不可上机。** 串口出现登录提示，但 D-Bus 和 wpa_supplicant 报错，未验证建号和 KDE 桌面。公开 initramfs 缺少早期 ADSP 固件和模块，平板 USB 主机供电链路与 Arch 恢复尚未验证。保留现有系统，不刷写或改槽。
+**保留 Arch，暂不启动或刷写。** 尚未验证真机图形登录、USB 主机供电、私有固件和恢复流程。可用 [只读检查脚本](scripts/caihong-r9-check.py) 在现有 Arch 上盘点文件，无需管理员权限。
+
+历史记录见 [R8 报告](RESULT-R8.md)。
 
 ## 关键文档导航
 
