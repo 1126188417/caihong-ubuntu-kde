@@ -129,6 +129,9 @@ if [[ -f "$IN_DIR/trial-usb/boot-trial-usb-v2.img" ]]; then
     "${TRIAL_EXTRA[@]}"
 fi
 
+if [[ -s "$IN_DIR/r9-module-report.json" ]]; then
+  cp "$IN_DIR/r9-module-report.json" "$REPORT_DIR/"
+fi
 R8_DUAL_PY="$SCRIPT_DIR/verify_r8_dual_root.py"
 # Legacy standalone bundles predate this contract. CI explicitly requires it.
 R8_REQUIRED="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("r8_dual_audit") is True))' "$IN_DIR/manifest.json")"

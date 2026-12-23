@@ -24,14 +24,14 @@ mkdir -p "$ROOTFS_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 PKGS=(
-  apt ubuntu-keyring kmod python3 systemd systemd-sysv systemd-oomd dbus udev polkitd sudo ca-certificates locales tzdata
+  apt ubuntu-keyring kmod python3 systemd systemd-sysv systemd-oomd dbus dbus-daemon dbus-user-session dbus-bin dbus-broker udev polkitd sudo ca-certificates locales tzdata
   network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber alsa-ucm-conf
   iio-sensor-proxy
   libgl1-mesa-dri mesa-vulkan-drivers
   plasma-desktop plasma-workspace plasma-session-wayland kwin-wayland
   breeze breeze-icon-theme yaru-theme-icon
   dolphin konsole ark kate plasma-nm bluedevil
-  plasma-discover packagekit polkit-kde-agent-1
+  plasma-discover packagekit polkit-kde-agent-1 xdg-desktop-portal xdg-desktop-portal-kde
   sddm sddm-theme-breeze powerdevil kscreen kde-config-screenlocker
   fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-config-qt
   fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
@@ -83,6 +83,11 @@ mv "$ROOTFS_DIR/caihong-apt-check.txt" "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -Fx 'Architecture: arm64' "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -E '^(Package|Version|Architecture):' "$OUT_DIR/apt-arm64-query-sample.txt"
 chroot "$ROOTFS_DIR" dpkg-query -W apt bluez packagekit plasma-discover plasma-desktop powerdevil fcitx5
+# Use the packaged broker for the system bus. Retain dbus-run-session
+# for non-systemd clients and the disposable ARM container check.
+test -s "$ROOTFS_DIR/usr/lib/systemd/system/dbus-broker.service"
+ln -sfn /usr/lib/systemd/system/dbus-broker.service "$ROOTFS_DIR/etc/systemd/system/dbus.service"
+chroot "$ROOTFS_DIR" dpkg-query -W dbus-broker xdg-desktop-portal xdg-desktop-portal-kde
 ln -sf /lib/systemd/system/graphical.target "$ROOTFS_DIR/etc/systemd/system/default.target"
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/caihong-firstboot.service \

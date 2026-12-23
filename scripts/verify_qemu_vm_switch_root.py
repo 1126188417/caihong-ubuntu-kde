@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R7 P1: Isolated ARM64 full-system VM (qemu-system-aarch64) PID 1 switch_root verification.
+"""R9: Isolated ARM64 full-system VM (qemu-system-aarch64) PID 1 switch_root verification.
 
 Boots a generic ARM64 virt Linux kernel with the REAL R7 trial initramfs (/init + trial_usb_guard.py +
 paired TRIAL_UUID) and a temporary copy of the paired USB trial ext4 image attached via file-backed
@@ -7,7 +7,7 @@ virtual USB mass storage (qemu-xhci + usb-storage), alongside an independent fil
 internal disk (virtio-blk-pci). Zero host block devices, zero USB passthrough, zero real hardware.
 
 Explicitly separates:
-  - Generic ARM64 virt VM PID 1 /init -> switch_root -> systemd verification
+  - Generic ARM64 virt VM PID 1 /init -> switch_root -> systemd and service checks
   - SM8650 caihong real hardware USB-C / PMIC GLINK / ADSP / UFS / display (remains NOT_TESTED)
 """
 from __future__ import annotations
@@ -283,6 +283,30 @@ def _qmp_hotplug_usb(sock_path: Path, usb_img_path: Path) -> Tuple[bool, str]:
         return False, str(exc)
 
 
+def service_evidence(lines: List[str]) -> dict:
+    """Use result messages, never infer startup from unit names or the login prompt."""
+    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", "\n".join(lines))
+    units = {
+        "system_bus": ("dbus.service", "dbus-broker.service"),
+        "network_manager": ("NetworkManager.service",),
+        "wpa_supplicant": ("wpa_supplicant.service",),
+    }
+    started = {}
+    failures = []
+    for group, aliases in units.items():
+        pattern = "(?:" + "|".join(re.escape(name) for name in aliases) + ")"
+        started[group] = bool(re.search(r"\bStarted " + pattern + r"(?=[ .\n]|$)", text))
+        for line in text.splitlines():
+            if re.search(r"(?:Failed to start |Dependency failed for |Start request repeated too quickly.*)" + pattern
+                         + "|" + pattern + r": (?:Failed with result|Main process exited|Start request repeated)",line):
+                failures.append(line[:300])
+    fatal = [x[:300] for x in text.splitlines() if "stack smashing detected" in x or "Kernel panic" in x]
+    return {"started": started, "failures": failures[-15:], "fatal": fatal[-8:],
+            "firstboot_requested": "Starting caihong-firstboot.service" in text,
+            "zram_kernel_module_missing": "Failed to find module 'zram'" in text or 'modprobe "zram" failed' in text,
+            "passed": all(started.values()) and not failures and not fatal}
+
+
 def _run_vm_case(
     name: str,
     qemu_bin: str,
@@ -296,6 +320,7 @@ def _run_vm_case(
     delayed_usb_disk: Optional[Path] = None,
     tmp: Optional[Path] = None,
     attach_usb_kbd: bool = False,
+    check_services: bool = False,
 ) -> Dict[str, object]:
     """Launch isolated qemu-system-aarch64 TCG VM, stream serial log, optionally hotplug USB via QMP, and verify internal disk hash."""
     print(f"[vm] Starting {name}, deadline {timeout_secs}s", flush=True)
@@ -386,6 +411,10 @@ def _run_vm_case(
             time.sleep(2.5)
             hotplugged, hotplug_note = _qmp_hotplug_usb(qmp_sock, delayed_usb_disk)
 
+        if check_services and login_prompt_seen and systemd_pid1_seen and not stop_hit:
+            state = service_evidence(lines)
+            if state["passed"] or state["failures"] or state["fatal"]:
+                stop_hit = "service evidence and login"
         if not stop_hit:
             for pat in stop_patterns:
                 if pat == "FAIL-CLOSED [" and not fail_closed_line:
@@ -445,6 +474,9 @@ def _run_vm_case(
     proc.stdout.close()
     elapsed = round(time.monotonic() - t0, 2)
     print(f"[vm] {name} elapsed={elapsed}s switch_root={switch_root_seen} systemd={systemd_pid1_seen} stop={stop_hit!r} reason={fail_closed_line[:160]!r}", flush=True)
+    health = service_evidence(lines) if check_services else None
+    if health is not None:
+        print("[r9-services]", json.dumps(health), flush=True)
     sha_after = sha256_file(internal_disk)
     # Extract key serial summary lines (initramfs + systemd + errors)
     interesting = [
@@ -479,14 +511,15 @@ def _run_vm_case(
             "final_content_unchanged": (sha_before == sha_after),
             "zero_reads_note": "An equal final SHA256 shows no persistent content change. It cannot exclude transient writes; zero blkid/mount reads on non-USB disks is enforced by sysfs-first filtering in /init and trial_usb_guard.py (not provable from disk hash alone).",
         },
+        "service_health": health,
         "serial_total_lines": len(lines),
         "serial_summary_lines": interesting[:60],
-        "serial_tail_lines": lines[-25:],
+        "serial_tail_lines": lines[-300:] if check_services else lines[-25:],
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="R7 P1: Isolated qemu-system-aarch64 PID 1 switch_root verification")
+    ap = argparse.ArgumentParser(description="R9: Isolated qemu-system-aarch64 PID 1 switch_root verification")
     ap.add_argument("--trial-dir", type=Path, required=True)
     ap.add_argument("--vm-kernel-deb", type=Path, required=True)
     ap.add_argument("--vm-modules-deb", type=Path, default=None)
@@ -559,11 +592,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         shutil.copy2(usb_raw_base, usb_pos)
         res_pos = _run_vm_case(
             "vm_positive_pid1_switch_root",
-            qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
+            qemu_bin, raw_kernel, vm_initrd,
+            base_cmd_ok + " systemd.log_color=no systemd.show_status=yes systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info",
+            sim_internal,
             usb_disks=[usb_pos],
-            timeout_secs=150,
-            stop_patterns=["Reached target multi-user.target", "Reached target Multi-User System", "login:"],
-            attach_usb_kbd=True,
+            timeout_secs=300,
+            stop_patterns=["Kernel panic", "FAIL-CLOSED ["],
+            attach_usb_kbd=True, check_services=True,
         )
 
         usb_pos.unlink()
@@ -573,7 +608,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "vm_negative_no_usb",
             qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
             usb_disks=[],
-            timeout_secs=60,
+            timeout_secs=100,
             stop_patterns=["FAIL-CLOSED ["],
         )
 
@@ -584,7 +619,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "vm_negative_wrong_uuid",
             qemu_bin, raw_kernel, vm_initrd, base_cmd_bad_uuid, sim_internal,
             usb_disks=[usb_wrong],
-            timeout_secs=60,
+            timeout_secs=100,
             stop_patterns=["FAIL-CLOSED ["],
         )
 
@@ -599,7 +634,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "vm_negative_duplicate_uuid_two_usb",
             qemu_bin, raw_kernel, vm_initrd, base_cmd_ok, sim_internal,
             usb_disks=[usb_dup1, usb_dup2],
-            timeout_secs=60,
+            timeout_secs=100,
             stop_patterns=["FAIL-CLOSED ["],
         )
 
@@ -621,6 +656,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pos_ok = bool(
         res_pos["pid1_init_seen"]
+        and res_pos["usb_kbd_enumerated"]
+        and res_pos["login_prompt_seen"]
+        and res_pos["service_health"]["passed"]
         and res_pos["usb_root_selected_line"]
         and res_pos["switch_root_seen"]
         and res_pos["systemd_pid1_seen"]
@@ -671,6 +709,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     report = {
         "vm_verification_executed": True,
+        "vm_service_checks_passed": res_pos["service_health"]["passed"],
+        "wifi_association": "NOT_TESTED",
+        "display_manager_login": "NOT_TESTED",
         "all_cases_passed": all_passed,
         "first_failure_point": first_failure,
         "hardware_equivalence_disclaimer": (

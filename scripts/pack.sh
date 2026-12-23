@@ -75,6 +75,7 @@ mkdir -p "$STAGE"
 zstd -dc "$ROOTFS_DIR/ubuntu-rootfs.tar.zst" | tar --numeric-owner --xattrs --acls -xf - -C "$STAGE"
 zstd -dc "$KCAND/modules.tar.zst" | tar --numeric-owner -xf - -C "$STAGE"
 depmod -b "$STAGE" "$KREL"
+python3 scripts/r9-module-check.py "$STAGE" "$KREL" | tee "$OUT_DIR/r9-module-report.json"
 
 ZRAM_ENABLED=false
 if [[ -f "$STAGE/etc/systemd/zram-generator.conf.d/60-caihong-8gb.conf" ]]; then
@@ -232,6 +233,6 @@ PYEOF
     trial-usb/ubuntu-caihong-trial-usb-arm64.ext4.img.zst \
     trial-usb/trial-initramfs-manifest.json \
     ubuntu-caihong-arm64.ext4.sparse.img.zst \
-    verify_r8_dual_root.py manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json kernel-candidate.config > SHA256SUMS
+    verify_r8_dual_root.py manifest.json sources.lock packages.tsv firmware-status.json dtb-firmware-audit.json kernel-candidate.config r9-module-report.json > SHA256SUMS
 )
 echo "[pack] Candidate bundle + paired USB trial images assembled successfully."
