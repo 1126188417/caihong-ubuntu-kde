@@ -15,6 +15,9 @@ if [[ "${1:-}" == "--guest" ]]; then
   export LC_ALL=C
   if [[ ! -s /etc/machine-id ]]; then dbus-uuidgen > /etc/machine-id; fi
   mkdir -p /run/dbus
+  test ! -e /dev/dri
+  mkdir /dev/dri
+  echo R9_TEST_DRI_DIRECTORY=EMPTY
   dbus-daemon --system --fork --nopidfile
   busctl --system --no-pager list >/dev/null
   echo 'R9_SYSTEM_BUS_CONTAINER=PASS'
