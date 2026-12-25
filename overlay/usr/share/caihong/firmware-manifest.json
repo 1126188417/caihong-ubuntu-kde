@@ -87,13 +87,13 @@
       "dts_firmware_name": null,
       "hardware_required": true,
       "cloud_redistributable": true,
-      "origin_note": "Requested by msm/adreno driver from linux-firmware; distinct from gen70900_zap.mbn and gen70900_gmu.bin",
+      "origin_note": "Requested by msm/adreno driver from linux-firmware; distinct from gen70900_zap.mbn and gmu_gen70900.bin",
       "default_missing_status": "MISSING"
     },
     {
       "id": "gpu-gmu",
       "component": "Adreno 750 GMU Firmware",
-      "path": "qcom/gen70900_gmu.bin",
+      "path": "qcom/gmu_gen70900.bin",
       "dts_node": "gpu (driver-requested)",
       "dts_firmware_name": null,
       "hardware_required": true,
@@ -137,18 +137,18 @@
     {
       "id": "wifi-wcn7850-amss",
       "component": "Qualcomm WCN7850 Wi-Fi AMSS Firmware",
-      "path": "ath12k/WCN7850/hw2.0/amss.bin",
+      "path": "ath12k/WCN7850/hw2.0/caihong/amss.bin",
       "dts_node": "pcieport0/wifi@0 (pci17cb,1107)",
       "dts_firmware_name": "caihong",
       "hardware_required": true,
       "cloud_redistributable": true,
-      "origin_note": "ath12k uses DTS firmware-name='caihong' as board variant selector alongside WCN7850/hw2.0/amss.bin",
+      "origin_note": "ath12k uses DTS firmware-name='caihong' as board variant selector alongside WCN7850/hw2.0/caihong/amss.bin",
       "default_missing_status": "MISSING"
     },
     {
       "id": "wifi-wcn7850-m3",
       "component": "Qualcomm WCN7850 Wi-Fi M3 Firmware",
-      "path": "ath12k/WCN7850/hw2.0/m3.bin",
+      "path": "ath12k/WCN7850/hw2.0/caihong/m3.bin",
       "dts_node": "pcieport0/wifi@0 (pci17cb,1107)",
       "dts_firmware_name": "caihong",
       "hardware_required": true,

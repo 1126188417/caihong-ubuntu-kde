@@ -13,9 +13,9 @@
 | # | Manifest ID | 相对路径（`/lib/firmware/...`） | 分类 | 可验证包来源 / 版本与可信摘要获取方式 |
 |---:|---|---|---|---|
 | 1 | `gpu-sqe` | `qcom/gen70900_sqe.fw` | `public_redistributable` | Ubuntu 26.04 `linux-firmware`（经 `ubuntu-keyring` GPG 签名的 `Release`/`Packages`）或上游 `linux-firmware` 签名标签；使用 `dpkg -S` + `sha256sum` 校验已签名 `.deb` 内文件 |
-| 2 | `gpu-gmu` | `qcom/gen70900_gmu.bin` | `public_redistributable` | 同上（Ubuntu 26.04 `linux-firmware` / 上游 `linux-firmware` 签名标签） |
-| 3 | `wifi-wcn7850-amss` | `ath12k/WCN7850/hw2.0/amss.bin` | `public_redistributable` | 同上（`linux-firmware` WCN7850 hw2.0；核对 `WHENCE` 与发布签名） |
-| 4 | `wifi-wcn7850-m3` | `ath12k/WCN7850/hw2.0/m3.bin` | `public_redistributable` | 同上（`linux-firmware` WCN7850 hw2.0） |
+| 2 | `gpu-gmu` | `qcom/gmu_gen70900.bin` | `public_redistributable` | 同上（Ubuntu 26.04 `linux-firmware` / 上游 `linux-firmware` 签名标签） |
+| 3 | `wifi-wcn7850-amss` | `ath12k/WCN7850/hw2.0/caihong/amss.bin` | `public_redistributable` | 同上（`linux-firmware` WCN7850 hw2.0；核对 `WHENCE` 与发布签名） |
+| 4 | `wifi-wcn7850-m3` | `ath12k/WCN7850/hw2.0/caihong/m3.bin` | `public_redistributable` | 同上（`linux-firmware` WCN7850 hw2.0） |
 | 5 | `bt-wcn7850` | `qca/hmtbtfw20.tlv` | `public_redistributable` | 同上（`linux-firmware` WCN7850 Bluetooth；需与配套 `hmtnv20.b*` 匹配） |
 | 6 | `touch-novatek` | `novatek/DT-novatek-nt36532.bin` | `device_local_only` | 用户合法持有的 OPD2404 官方全量 OTA `payload.bin`（经官方 OTA 签名验证）或本机原始只读固件分区；核对提取来源版本号后写入本地 `trusted-firmware-hashes.json` |
 | 7 | `adsp-mbn` | `qcom/sm8650/Oneplus/caihong/adsp.mbn` | `device_local_only` | OPD2404 官方签名 OTA / `modem` 或 `vendor_dlkm` 分区（含 Qualcomm ELF/MBN 签名段）；与 `adsp_dtb.mbn` 必须来自同一官方版本 |
