@@ -15,11 +15,11 @@ FILES = {
     "iris-vpu": "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn",
     "gpu-zap": "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
     "gpu-sqe": "qcom/gen70900_sqe.fw",
-    "gpu-gmu": "qcom/gen70900_gmu.bin",
+    "gpu-gmu": "qcom/gmu_gen70900.bin",
     "audio-aw88261-acf": "awinic/caihong-aw88261-acf.bin",
     "audio-tplg": "qcom/sm8650/SM8650-MTP-tplg.bin",
-    "wifi-wcn7850-amss": "ath12k/WCN7850/hw2.0/amss.bin",
-    "wifi-wcn7850-m3": "ath12k/WCN7850/hw2.0/m3.bin",
+    "wifi-wcn7850-amss": "ath12k/WCN7850/hw2.0/caihong/amss.bin",
+    "wifi-wcn7850-m3": "ath12k/WCN7850/hw2.0/caihong/m3.bin",
     "wifi-wcn7850-board2": "ath12k/WCN7850/hw2.0/board-2.bin",
     "bt-wcn7850": "qca/hmtbtfw20.tlv"
 }
@@ -63,7 +63,7 @@ def read(path):
 def main():
     if os.geteuid() == 0:
         raise SystemExit("请用普通用户运行，不要 sudo。")
-    if b"oneplus,caihong" not in read("/sys/firmware/devicetree/base/compatible").split(b"\\0"):
+    if b"oneplus,caihong" not in read("/sys/firmware/devicetree/base/compatible").split(b"\0"):
         raise SystemExit("未识别为 caihong，停止。")
     slot = read("/run/caihong/boot-slot").lstrip(b"_")
     root = Path("/usr/lib/firmware")
