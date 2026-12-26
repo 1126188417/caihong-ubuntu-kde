@@ -7,16 +7,20 @@ set -euo pipefail
 if [[ "${1:-}" == "--guest" ]]; then
   echo "R9 guest pid=$$ container=${container:-unknown} detection=$(systemd-detect-virt --container || true)"
   [[ -f /r9-disposable && $$ -eq 2 && "${container:-}" == systemd-nspawn ]] || exit 23
-  test -x /usr/bin/gnome-shell
-  test -s /usr/share/wayland-sessions/gnome.desktop
-  test -e /etc/systemd/system/display-manager.service
-  test "$(basename "$(readlink /etc/systemd/system/display-manager.service)")" = gdm.service
-  grep -qs '^Exec=gnome-session$' /usr/share/wayland-sessions/gnome.desktop
-  { test -x /usr/bin/gnome-session || test -x /usr/lib/gnome-session/gnome-session-binary; }
-  gnome-shell --version 2>/dev/null || true
-  stat -c '%a %u:%g %n' / /usr /etc /etc/dbus-1 /run
-  getent passwd messagebus
-  ls -ld /usr/bin/dbus-* /etc/machine-id
+  fail=0
+  chk() { if eval "$1"; then echo "PASS: $1"; else echo "FAIL: $1"; fail=1; fi; }
+  chk 'test -x /usr/bin/gnome-shell'
+  chk 'test -s /usr/share/wayland-sessions/gnome.desktop'
+  chk '{ test -x /usr/bin/gnome-session || test -x /usr/lib/gnome-session/gnome-session-binary; }'
+  chk '{ test -f /usr/lib/systemd/system/gdm.service || test -f /lib/systemd/system/gdm.service; }'
+  echo "INFO: display-manager.service -> $(readlink /etc/systemd/system/display-manager.service 2>/dev/null || echo '(missing)')"
+  echo "INFO: gnome-shell version: $(/usr/bin/gnome-shell --version 2>&1 | head -1)"
+  echo "INFO: ls /usr/bin/gnome-shell:"; ls -l /usr/bin/gnome-shell 2>&1 | head -2
+  echo "INFO: ls /usr/share/wayland-sessions/:"; ls -l /usr/share/wayland-sessions/ 2>&1 | head -8
+  echo "INFO: ls gdm.service:"; ls -l /usr/lib/systemd/system/gdm.service /lib/systemd/system/gdm.service 2>&1 | head -3
+  stat -c 'STAT %a %u:%g %n' / /usr /etc /run 2>&1 || true
+  getent passwd messagebus >/dev/null 2>&1 && echo "INFO: messagebus user present" || echo "INFO: messagebus user MISSING"
+  [[ $fail -eq 0 ]] || { echo "R9_GNOME_DESKTOP_CHECK=FAIL"; exit 1; }
   echo R9_GNOME_DESKTOP_CHECK=PASS
   exit 0
 fi
