@@ -29,7 +29,7 @@ PKGS=(
   iio-sensor-proxy upower
   libgl1-mesa-dri mesa-vulkan-drivers
   gnome-session gnome-shell gnome-settings-daemon mutter
-  yaru-theme-gnome-sound yaru-theme-icon
+  yaru-theme-icon yaru-theme-gtk yaru-theme-gnome-shell
   nautilus gnome-console gnome-text-editor network-manager-gnome
   gnome-control-center gnome-software packagekit xdg-desktop-portal xdg-desktop-portal-gnome
   gdm3 gnome-power-manager gnome-shell-extension-ubuntu-dock
