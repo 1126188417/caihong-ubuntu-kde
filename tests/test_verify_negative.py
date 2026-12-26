@@ -65,10 +65,10 @@ def _build_valid_rootfs_tree(rfs: Path, krel: str, second_ko_krel: str | None = 
     (rfs / "usr/local/sbin").mkdir(parents=True, exist_ok=True)
     (rfs / "usr/local/sbin/caihong-firstboot-setup.sh").write_text("#!/bin/bash\n", encoding="utf-8")
     (rfs / "usr/local/sbin/caihong-firstboot-setup.sh").chmod(0o755)
-    (rfs / "etc/sddm.conf.d").mkdir(parents=True, exist_ok=True)
-    (rfs / "etc/sddm.conf.d/10-caihong-wayland.conf").write_text("[General]\nDisplayServer=wayland\n", encoding="utf-8")
+    (rfs / "usr/lib/systemd/system").mkdir(parents=True, exist_ok=True)
+    (rfs / "usr/lib/systemd/system/gdm.service").write_text("[Unit]\n", encoding="utf-8")
     (rfs / "usr/share/wayland-sessions").mkdir(parents=True, exist_ok=True)
-    (rfs / "usr/share/wayland-sessions/plasma.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+    (rfs / "usr/share/wayland-sessions/gnome.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
 
     mod_dir = rfs / "lib/modules" / krel / "kernel/drivers"
     mod_dir.mkdir(parents=True, exist_ok=True)

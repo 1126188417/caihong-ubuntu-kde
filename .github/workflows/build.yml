@@ -1,4 +1,4 @@
-name: Build Caihong Ubuntu 26.04 ARM64 KDE
+name: Build Caihong Ubuntu 26.04 ARM64 GNOME
 
 on:
   push:
@@ -236,7 +236,7 @@ jobs:
           retention-days: 7
 
   rootfs-base:
-    name: RootFS Base (Ubuntu 26.04 ARM64 + KDE 6.6)
+    name: RootFS Base (Ubuntu 26.04 ARM64 + GNOME)
     needs: preflight
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -252,7 +252,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             mmdebstrap ubuntu-keyring rsync zstd tar python3 systemd-container
 
-      - name: Build Ubuntu 26.04 ARM64 KDE rootfs
+      - name: Build Ubuntu 26.04 ARM64 GNOME rootfs
         env:
           ENABLE_ZRAM_DEFAULT: ${{ inputs.enable_zram_default || 'true' }}
         run: |

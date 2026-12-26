@@ -15,12 +15,9 @@ from typing import Dict, List, Optional, Tuple
 
 
 REQUIRED_PATHS = [
-    "/etc/xdg/powerdevilrc",
+    "/etc/dconf/profile/user",
+    "/etc/dconf/db/local.d/00-caihong-scale",
     "/etc/systemd/logind.conf.d/60-caihong-power.conf",
-    "/etc/xdg/kdeglobals",
-    "/etc/xdg/kwinrc",
-    "/etc/xdg/kscreenlockerrc",
-    "/etc/environment.d/10-caihong-powerdevil.conf",
     "/etc/environment.d/60-fcitx5.conf",
     "/etc/systemd/zram-generator.conf.d/60-caihong-8gb.conf",
     "/etc/systemd/system/systemd-oomd.service.d/10-after-zram.conf",
@@ -30,7 +27,6 @@ REQUIRED_PATHS = [
     "/etc/udev/rules.d/99-caihong-dma-heap.rules",
     "/etc/NetworkManager/conf.d/35-caihong-wifi-powersave.conf",
     "/usr/local/sbin/caihong-firstboot-setup.sh",
-    "/usr/local/bin/caihong-scale",
     "/usr/share/caihong/r8-upstream-provenance.json",
 ]
 
@@ -120,7 +116,7 @@ def audit_ext4_root(ext4_img: Path, label: str, zram_expected: bool = True) -> D
         ok, stat_out = _debugfs_stat(ext4_img, p)
         if not ok:
             missing.append(p)
-        elif p in ("/usr/local/sbin/caihong-firstboot-setup.sh", "/usr/local/bin/caihong-scale"):
+        elif p == "/usr/local/sbin/caihong-firstboot-setup.sh":
             if not re.search(r"Mode:\s+0?755\b", stat_out):
                 content_errors.append(f"{p} is not executable (stat={stat_out.splitlines()[1] if len(stat_out.splitlines()) > 1 else ''})")
 
@@ -132,26 +128,14 @@ def audit_ext4_root(ext4_img: Path, label: str, zram_expected: bool = True) -> D
         if ok:
             forbidden_present.append(p)
 
-    if "/etc/xdg/powerdevilrc" not in missing:
-        content_errors.extend(audit_powerdevil_text(_debugfs_cat(ext4_img, "/etc/xdg/powerdevilrc")))
-
-    if "/etc/xdg/kdeglobals" not in missing:
-        kg = _debugfs_cat(ext4_img, "/etc/xdg/kdeglobals")
-        if "AccentColor=233,84,32" not in kg or "Theme=Yaru" not in kg or "FallbackTheme=breeze" not in kg:
-            content_errors.append("kdeglobals missing Ubuntu orange #E95420 / Yaru / Breeze fallback")
+    if "/etc/dconf/db/local.d/00-caihong-scale" not in missing:
+        if "scaling-factor=2" not in _debugfs_cat(ext4_img, "/etc/dconf/db/local.d/00-caihong-scale"):
+            content_errors.append("00-caihong-scale missing scaling-factor=2")
 
     if "/etc/systemd/logind.conf.d/60-caihong-power.conf" not in missing:
         lc = _debugfs_cat(ext4_img, "/etc/systemd/logind.conf.d/60-caihong-power.conf")
         if "HandlePowerKey=ignore" not in lc or "HandlePowerKeyLongPress=poweroff" not in lc:
             content_errors.append("60-caihong-power.conf missing expected PowerKey delegation")
-
-    if "/etc/environment.d/10-caihong-powerdevil.conf" not in missing:
-        if "POWERDEVIL_NO_DDCUTIL=1" not in _debugfs_cat(ext4_img, "/etc/environment.d/10-caihong-powerdevil.conf"):
-            content_errors.append("10-caihong-powerdevil.conf missing POWERDEVIL_NO_DDCUTIL=1")
-
-    if "/etc/xdg/kwinrc" not in missing:
-        if "org.fcitx.Fcitx5.desktop" not in _debugfs_cat(ext4_img, "/etc/xdg/kwinrc"):
-            content_errors.append("kwinrc missing Wayland Fcitx5 InputMethod wiring")
 
     if "/usr/share/caihong/r8-upstream-provenance.json" not in missing:
         try:

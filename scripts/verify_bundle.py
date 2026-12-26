@@ -395,10 +395,11 @@ def verify_rootfs_tree_dir(rootfs_dir: Path, expected_krel: str) -> Dict[str, ob
         if not (p.exists() or p.is_symlink()):
             raise VerificationError("FIRSTBOOT_MISSING", f"Missing {label}: {p}")
 
-    if not (rootfs_dir / "etc/sddm.conf.d/10-caihong-wayland.conf").is_file():
-        raise VerificationError("SDDM_CONFIG_MISSING", "Missing SDDM config")
-    if not (rootfs_dir / "usr/share/wayland-sessions/plasma.desktop").is_file():
-        raise VerificationError("WAYLAND_SESSION_MISSING", "Missing Wayland session")
+    if not (rootfs_dir / "usr/share/wayland-sessions/gnome.desktop").is_file():
+        raise VerificationError("WAYLAND_SESSION_MISSING", "Missing GNOME Wayland session")
+    if not ((rootfs_dir / "usr/lib/systemd/system/gdm.service").exists()
+            or (rootfs_dir / "lib/systemd/system/gdm.service").exists()):
+        raise VerificationError("DISPLAY_MANAGER_MISSING", "Missing GDM display manager")
 
     mod_dir = rootfs_dir / "lib/modules" / expected_krel
     prefix = f"/lib/modules/{expected_krel}"
@@ -448,8 +449,8 @@ def verify_rootfs_ext4_debugfs(ext4_img: Path, expected_krel: str) -> Dict[str, 
         ("FIRSTBOOT_MISSING", "/etc/systemd/system/caihong-firstboot.service"),
         ("FIRSTBOOT_MISSING", "/etc/systemd/system/multi-user.target.wants/caihong-firstboot.service"),
         ("FIRSTBOOT_MISSING", "/usr/local/sbin/caihong-firstboot-setup.sh"),
-        ("SDDM_CONFIG_MISSING", "/etc/sddm.conf.d/10-caihong-wayland.conf"),
-        ("WAYLAND_SESSION_MISSING", "/usr/share/wayland-sessions/plasma.desktop"),
+        ("DISPLAY_MANAGER_MISSING", "/usr/lib/systemd/system/gdm.service"),
+        ("WAYLAND_SESSION_MISSING", "/usr/share/wayland-sessions/gnome.desktop"),
     ]:
         ok, _ = _debugfs_stat_exists(ext4_img, img_path)
         if not ok:
@@ -488,8 +489,8 @@ def verify_rootfs_ext4_debugfs(ext4_img: Path, expected_krel: str) -> Dict[str, 
                 "/etc/systemd/system/caihong-firstboot.service",
                 "/etc/systemd/system/multi-user.target.wants/caihong-firstboot.service",
                 "/usr/local/sbin/caihong-firstboot-setup.sh",
-                "/etc/sddm.conf.d/10-caihong-wayland.conf",
-                "/usr/share/wayland-sessions/plasma.desktop",
+                "/usr/lib/systemd/system/gdm.service",
+                "/usr/share/wayland-sessions/gnome.desktop",
             ],
         }
 

@@ -1,7 +1,7 @@
 [Unit]
-Description=Caihong Ubuntu 26.04 KDE Offline First-Boot User Setup
+Description=Caihong Ubuntu 26.04 GNOME Offline First-Boot User Setup
 ConditionPathExists=/usr/local/sbin/caihong-firstboot-setup.sh
-Before=sddm.service getty@tty1.service
+Before=gdm.service getty@tty1.service
 After=local-fs.target
 
 [Service]

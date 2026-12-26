@@ -63,10 +63,10 @@ def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: 
     (rfs / "usr/local/sbin").mkdir(parents=True)
     (rfs / "usr/local/sbin/caihong-firstboot-setup.sh").write_text("#!/bin/bash\n", encoding="utf-8")
     (rfs / "usr/local/sbin/caihong-firstboot-setup.sh").chmod(0o755)
-    (rfs / "etc/sddm.conf.d").mkdir(parents=True)
-    (rfs / "etc/sddm.conf.d/10-caihong-wayland.conf").write_text("[General]\nDisplayServer=wayland\n", encoding="utf-8")
+    (rfs / "usr/lib/systemd/system").mkdir(parents=True)
+    (rfs / "usr/lib/systemd/system/gdm.service").write_text("[Unit]\n", encoding="utf-8")
     (rfs / "usr/share/wayland-sessions").mkdir(parents=True)
-    (rfs / "usr/share/wayland-sessions/plasma.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+    (rfs / "usr/share/wayland-sessions/gnome.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
     mod_dir = rfs / "lib/modules" / KREL / "kernel/drivers"
     mod_dir.mkdir(parents=True)
     (mod_dir / "mod1.ko").write_bytes(b"\x7fELF\x00vermagic=" + KREL.encode() + b" SMP\x00")
@@ -97,7 +97,7 @@ def _build_standalone_bundle(bundle_dir: Path, tmp_work: Path, use_real_sparse: 
         f'AOSP_MKBOOTIMG_COMMIT="{PIN}"\nHIST_BOOT_B_BYTES=201326592\nHIST_SDA14_BYTES=235670663168\n',
         encoding="utf-8",
     )
-    (bundle_dir / "packages.tsv").write_text("plasma-session-wayland\t4:6.6.4-0ubuntu2\tarm64\n", encoding="utf-8")
+    (bundle_dir / "packages.tsv").write_text("gnome-shell\t48.0-1ubuntu1\tarm64\n", encoding="utf-8")
     (bundle_dir / "dtb-firmware-audit.json").write_text(json.dumps({"passed": True}) + "\n", encoding="utf-8")
     fw_status, _ = ft.check_firmware(rfs, MANIFEST_PATH, strict=False)
     (bundle_dir / "firmware-status.json").write_text(json.dumps(fw_status, indent=2) + "\n", encoding="utf-8")
@@ -403,7 +403,7 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         # Build trial ext4 image with matching UUID and all isolation policy files
         trfs = self.root / f"trial_rfs_{bundle_dir.name}"
         for d in ("sbin", "etc/systemd/system/multi-user.target.wants", "etc/systemd/system-generators", "etc/udev/rules.d", "etc/xdg",
-                  "usr/local/sbin", "etc/sddm.conf.d", "usr/share/wayland-sessions", "lib/modules/" + KREL + "/kernel/drivers"):
+                  "usr/local/sbin", "usr/lib/systemd/system", "usr/share/wayland-sessions", "lib/modules/" + KREL + "/kernel/drivers"):
             (trfs / d).mkdir(parents=True, exist_ok=True)
         (trfs / "sbin/init").write_text("#!/bin/sh\n", encoding="utf-8")
         (trfs / "sbin/init").chmod(0o755)
@@ -411,8 +411,8 @@ class TestOfflineStandaloneRepack(unittest.TestCase):
         (trfs / "etc/systemd/system/caihong-firstboot.service").write_text("[Unit]\n", encoding="utf-8")
         (trfs / "usr/local/sbin/caihong-firstboot-setup.sh").write_text("#!/bin/bash\n", encoding="utf-8")
         (trfs / "usr/local/sbin/caihong-firstboot-setup.sh").chmod(0o755)
-        (trfs / "etc/sddm.conf.d/10-caihong-wayland.conf").write_text("[General]\nDisplayServer=wayland\n", encoding="utf-8")
-        (trfs / "usr/share/wayland-sessions/plasma.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+        (trfs / "usr/lib/systemd/system/gdm.service").write_text("[Unit]\n", encoding="utf-8")
+        (trfs / "usr/share/wayland-sessions/gnome.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
         (trfs / "etc/fstab").write_text(
             f"UUID={trial_uuid} / ext4 errors=remount-ro,noatime 0 1\n", encoding="utf-8"
         )

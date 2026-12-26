@@ -18,7 +18,7 @@ if awk -F: '$3 >= 1000 && $3 < 65534 {found=1} END {exit !found}' "$PASSWD_FILE"
   exit 0
 fi
 
-echo "=== OnePlus Pad Pro Ubuntu 26.04 KDE 首次启动用户创建 ==="
+echo "=== OnePlus Pad Pro Ubuntu 26.04 GNOME 首次启动用户创建 ==="
 echo "提示：TTY1 首次向导需要通过 USB-C 扩展坞外接有线键盘或 Pogo 触点键盘输入；不依赖蓝牙或触控软键盘。"
 
 attempt=0

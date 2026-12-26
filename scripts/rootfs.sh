@@ -28,15 +28,14 @@ PKGS=(
   network-manager bluez wpasupplicant pipewire pipewire-pulse wireplumber alsa-ucm-conf
   iio-sensor-proxy upower
   libgl1-mesa-dri mesa-vulkan-drivers
-  plasma-desktop plasma-workspace plasma-session-wayland kwin-wayland
-  breeze breeze-icon-theme yaru-theme-icon
-  dolphin konsole ark kate plasma-nm bluedevil
-  plasma-discover packagekit polkit-kde-agent-1 xdg-desktop-portal xdg-desktop-portal-kde
-  sddm sddm-theme-breeze powerdevil kscreen kde-config-screenlocker
+  gnome-session gnome-shell gnome-settings-daemon mutter
+  yaru-theme-gnome-sound yaru-theme-icon
+  nautilus gnome-console gnome-text-editor network-manager-gnome
+  gnome-control-center gnome-software packagekit xdg-desktop-portal xdg-desktop-portal-gnome
+  gdm3 gnome-power-manager gnome-shell-extension-ubuntu-dock
   fcitx5 fcitx5-rime fcitx5-chinese-addons fcitx5-config-qt
   fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
-  maliit-keyboard
-  language-pack-zh-hans language-pack-kde-zh-hans fonts-noto-cjk fonts-ubuntu
+  language-pack-zh-hans language-pack-gnome-zh-hans fonts-noto-cjk fonts-ubuntu
   systemd-zram-generator
   curl jq file less vim-tiny
 )
@@ -56,7 +55,7 @@ mmdebstrap \
   "deb ${UBUNTU_MIRROR} ${UBUNTU_SUITE}-updates main universe" \
   "deb ${UBUNTU_MIRROR} ${UBUNTU_SUITE}-security main universe"
 
-echo "[rootfs] Applying overlay (KDE Ubuntu orange #E95420, PowerDevil, Fcitx5, First-boot, ZRAM)..."
+echo "[rootfs] Applying overlay (GNOME Ubuntu orange #E95420, Fcitx5, First-boot, ZRAM)..."
 rsync -a overlay/ "$ROOTFS_DIR/"
 
 if [[ "${ENABLE_ZRAM_DEFAULT:-true}" != "true" ]]; then
@@ -82,12 +81,12 @@ test -x "$ROOTFS_DIR/usr/bin/apt-get"
 mv "$ROOTFS_DIR/caihong-apt-check.txt" "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -Fx 'Architecture: arm64' "$OUT_DIR/apt-arm64-query-sample.txt"
 grep -E '^(Package|Version|Architecture):' "$OUT_DIR/apt-arm64-query-sample.txt"
-chroot "$ROOTFS_DIR" dpkg-query -W apt bluez packagekit plasma-discover plasma-desktop powerdevil fcitx5
+chroot "$ROOTFS_DIR" dpkg-query -W apt bluez packagekit gnome-shell gnome-control-center gnome-power-manager fcitx5
 # Use the packaged broker for the system bus. Retain dbus-run-session
 # for non-systemd clients and the disposable ARM container check.
 test -s "$ROOTFS_DIR/usr/lib/systemd/system/dbus-broker.service"
 ln -sfn /usr/lib/systemd/system/dbus-broker.service "$ROOTFS_DIR/etc/systemd/system/dbus.service"
-chroot "$ROOTFS_DIR" dpkg-query -W dbus-broker xdg-desktop-portal xdg-desktop-portal-kde
+chroot "$ROOTFS_DIR" dpkg-query -W dbus-broker xdg-desktop-portal xdg-desktop-portal-gnome
 ln -sf /lib/systemd/system/graphical.target "$ROOTFS_DIR/etc/systemd/system/default.target"
 mkdir -p "$ROOTFS_DIR/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/caihong-firstboot.service \

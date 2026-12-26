@@ -397,9 +397,9 @@ def _run_vm_case(
             multi_user_reached = True
         if "login:" in clean:
             login_prompt_seen = True
-        if "sddm" in clean.lower():
+        if "gdm" in clean.lower():
             sddm_seen = True
-        if "plasmashell" in clean.lower() or "startplasma" in clean.lower():
+        if "gnome-shell" in clean.lower():
             plasma_seen = True
         if "QEMU USB Keyboard" in clean and ("Product:" in clean or "input:" in clean):
             usb_kbd_enumerated = True
@@ -496,8 +496,8 @@ def _run_vm_case(
         "systemd_pid1_seen": systemd_pid1_seen,
         "reached_multi_user_target": multi_user_reached,
         "login_prompt_seen": login_prompt_seen,
-        "sddm_log_hint": sddm_seen, "sddm_session": "NOT_TESTED",
-        "plasma_log_hint": plasma_seen, "plasma_session": "NOT_TESTED",
+        "gdm_log_hint": sddm_seen, "gdm_session": "NOT_TESTED",
+        "gnome_shell_log_hint": plasma_seen, "gnome_shell_session": "NOT_TESTED",
         "usb_kbd_attached_same_bus": attach_usb_kbd,
         "usb_kbd_key_events": "NOT_TESTED",
         "usb_kbd_enumerated": usb_kbd_enumerated if attach_usb_kbd else None,

@@ -1,5 +1,5 @@
 # Upstream source locks for OnePlus Pad Pro (caihong / OPD2404 / SM8650)
-# Ubuntu 26.04 LTS (resolute) ARM64 + KDE Plasma 6.6 cloud build
+# Ubuntu 26.04 LTS (resolute) ARM64 + GNOME cloud build
 
 GEZEOW_UBUNTU_REPO="https://github.com/Gezeow/opd2404-ubuntu.git"
 GEZEOW_UBUNTU_COMMIT="d7fe977669d7f950645cef5f05da9735ce805da5"

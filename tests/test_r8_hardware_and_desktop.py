@@ -137,13 +137,9 @@ class TestR8HardwareAndDesktop(unittest.TestCase):
         self.assertIn("needs.rootfs-base.result == 'success'", wf)
 
     def test_2_powerdevil_three_modes_and_logind_delegation(self):
-        pd = (REPO_ROOT / "overlay/etc/xdg/powerdevilrc").read_text(encoding="utf-8")
-        self.assertEqual(r8_dual.audit_powerdevil_text(pd), [])
+        # GNOME does not ship KDE PowerDevil config; the KDE power profiles are gone.
+        self.assertFalse((REPO_ROOT / "overlay/etc/xdg/powerdevilrc").exists())
         self.assertFalse((REPO_ROOT / "overlay/etc/xdg/powermanagementprofilesrc").exists())
-
-        # Negative: altering AC timeout or missing LowBattery must fail audit
-        bad_pd = pd.replace("TurnOffDisplayIdleTimeoutSec=600", "TurnOffDisplayIdleTimeoutSec=999")
-        self.assertTrue(len(r8_dual.audit_powerdevil_text(bad_pd)) > 0)
 
         logind = (REPO_ROOT / "overlay/etc/systemd/logind.conf.d/60-caihong-power.conf").read_text(encoding="utf-8")
         self.assertIn("HandlePowerKey=ignore", logind)
@@ -227,20 +223,20 @@ class TestR8HardwareAndDesktop(unittest.TestCase):
             res = r8_dual.audit_ext4_root(img, "test_valid")
             self.assertTrue(res["passed"], f"Expected pass, got: {res}")
 
-            # Negative: inject forbidden caihong-slot and remove powerdevilrc -> MUST FAIL
+            # Negative: inject forbidden caihong-slot and remove the GNOME scale dconf -> MUST FAIL
             (stage / "usr/local/sbin/caihong-slot").write_text("#!/bin/sh\n", encoding="utf-8")
-            (stage / "etc/xdg/powerdevilrc").unlink()
+            (stage / "etc/dconf/db/local.d/00-caihong-scale").unlink()
             img_bad = t / "test_bad.ext4"
             subprocess.run(["truncate", "-s", "8M", str(img_bad)], check=True)
             subprocess.run(["/sbin/mke2fs", "-q", "-t", "ext4", "-b", "4096", "-d", str(stage), str(img_bad)], check=True)
             res_bad = r8_dual.audit_ext4_root(img_bad, "test_bad")
             self.assertFalse(res_bad["passed"])
-            self.assertIn("/etc/xdg/powerdevilrc", res_bad["missing_required_paths"])
+            self.assertIn("/etc/dconf/db/local.d/00-caihong-scale", res_bad["missing_required_paths"])
             self.assertIn("/usr/local/sbin/caihong-slot", res_bad["forbidden_paths_present"])
 
     def test_6_firstboot_service_ordering_and_zero_password_logging(self):
         svc = (REPO_ROOT / "overlay/etc/systemd/system/caihong-firstboot.service").read_text(encoding="utf-8")
-        self.assertIn("Before=sddm.service getty@tty1.service", svc)
+        self.assertIn("Before=gdm.service getty@tty1.service", svc)
         script = (REPO_ROOT / "overlay/usr/local/sbin/caihong-firstboot-setup.sh").read_text(encoding="utf-8")
         self.assertIn("umask 077", script)
         self.assertNotIn("chpasswd", script)

@@ -1,8 +1,0 @@
-[General]
-AccentColor=233,84,32
-accentColorFromWallpaper=false
-font=Ubuntu,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
-
-[Icons]
-Theme=Yaru
-FallbackTheme=breeze
