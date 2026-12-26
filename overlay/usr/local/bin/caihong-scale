@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Helper to switch GNOME display scaling on OnePlus Pad Pro (caihong).
+# GNOME exposes integer scaling via gsettings; fractional scaling additionally
+# requires org.gnome.mutter experimental-features=['scale-monitor-framebuffer'].
+set -euo pipefail
+
+SCALE="${1:-2}"
+case "$SCALE" in
+  1|2|3) ;;
+  *)
+    echo "Usage: caihong-scale [1|2|3]" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v gsettings >/dev/null 2>&1; then
+  echo "ERROR: gsettings not found" >&2
+  exit 1
+fi
+
+gsettings set org.gnome.desktop.interface scaling-factor "$SCALE"
+echo "Applied GNOME scaling-factor=$SCALE (integer ${SCALE}x)."
