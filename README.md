@@ -1,3 +1,3 @@
-# HW15 caihong
+# HW16 caihong
 
-Use pad.py without sudo. check reads speaker levels, volume applies 288 to HW14 and restarts WirePlumber, undo restores 240. Stop media first. Power test (power) blanks GNOME for four seconds without locking or suspending. Simulated audio tests only.
+Run screen.py as the desktop user. 60-second screen blanking trial only. A fixed sudo helper observes pmic_pwrkey release and gpio-keys lid events while inhibiting logind key, lid and sleep actions. Screen blanking does not lock the session. Remain with the tablet and reopen the cover before the test expires. No persistent policy changes. Tested with simulated events.
