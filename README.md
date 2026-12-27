@@ -1,3 +1,3 @@
-# HW16 caihong
+# HW17 Caihong display test service
 
-Run screen.py as the desktop user. 60-second screen blanking trial only. A fixed sudo helper observes pmic_pwrkey release and gpio-keys lid events while inhibiting logind key, lid and sleep actions. Screen blanking does not lock the session. Remain with the tablet and reopen the cover before the test expires. No persistent policy changes. Tested with simulated events.
+For alarm on GNOME Wayland with short power configured to ignore in logind and nothing in GNOME. User runs python3 -I -S display.py and may remove with python3 -I -S display.py undo. Requires sudo for installing a local socket and a restricted button relay. Screen blanking only. Closing the cover suppresses the logind lid action while connected. It does not lock, unlock or suspend. Use Super+L before leaving unattended. No GPT changes. Unit syntax and mock event tests only.
