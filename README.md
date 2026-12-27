@@ -1,6 +1,58 @@
+# 一加平板 Pro · DSP 分段安装
+
+## 已显示 DSP READY 76 · 从这里安装
+
+只适用于已运行本页下载脚本、缺少全部 76 个分段的 caihong。若尚未下载，请先看下方下载步骤。请保持供电稳定，先保存工作。以下命令沿用当前终端的代理设置。
+
+复制整段执行。命令下载并验证 [install.py](install.py)，然后用 sudo 将本机缓存中的 76 个分段添加到 `/usr/lib/firmware/qcom/sm8650/Oneplus/caihong/`，留下回退标记。会核对机型、4 个原始文件和全部分段，拒绝覆盖。不会刷写启动分区、重建 initramfs、在线重启 DSP 或自动重启平板。
+
+```bash
+(
+  set -e
+  cd "$(mktemp -d)"
+  curl -fL --retry 2 -o install.py https://raw.githubusercontent.com/1126188417/caihong-ubuntu-kde/dsp/install.py
+  echo '0f95e49a10a0bda4be5e54879e53868717a7f03526ad33dc14b16177ffa37f6a  install.py' | sha256sum -c -
+  sudo python3 -I install.py install "$HOME/caihong-dsp-ea7880"
+)
+```
+
+出现 **DSP INSTALLED 76 | 80/80 verified** 或 **already verified** 后，保存文件，在 GNOME 菜单正常重启一次。若提示 STOP、摘要不符或其他错误，先不要重启，记录最后几行。不要强制断电。脚本只做过模拟测试，不能保证真机加载成功，手头没有恢复条件时可暂缓重启。
+
+## 重启后 · 检查电池和处理器
+
+```bash
+grep -H . /sys/class/remoteproc/*/{name,state}
+cat /sys/class/power_supply/qcom-battmgr-bat/{capacity,status}
+```
+
+电量以实际读数为准。若仍有错误，保留上方输出和以下日志。无需上传固件。
+
+```bash
+sudo dmesg | grep -Ei 'adsp|cdsp|battmgr|remoteproc' | tail -30
+```
+
+<details>
+<summary>仅在需要撤销时使用，正常安装请跳过</summary>
+
+仅在可打开终端时有效。回退检查标记和现存分段的摘要，只移除本工具安装的分段和标记。保留原始四个主文件与用户缓存。撤销不会立即卸载运行中的固件，正常重启后生效。
+
+```bash
+(
+  set -e
+  cd "$(mktemp -d)"
+  curl -fL --retry 2 -o install.py https://raw.githubusercontent.com/1126188417/caihong-ubuntu-kde/dsp/install.py
+  echo '0f95e49a10a0bda4be5e54879e53868717a7f03526ad33dc14b16177ffa37f6a  install.py' | sha256sum -c -
+  sudo python3 -I install.py undo
+)
+```
+
+</details>
+
+---
+
 # 一加平板 Pro · 下载并校验 DSP 分段
 
-仅适用于 caihong。此分支提供下载工具，未包含固件。保留原系统和当前桌面，不需要 sudo 或重启。可返回 [GNOME 分支](https://github.com/1126188417/caihong-ubuntu-kde/tree/feat/gnome-desktop) 查看构建说明。
+仅适用于 caihong。下载步骤无需 sudo 或重启。此仓库不含固件。可返回 [GNOME 分支](https://github.com/1126188417/caihong-ubuntu-kde/tree/feat/gnome-desktop) 查看构建说明。
 
 ## 第一步 · 按需设置代理
 
