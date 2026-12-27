@@ -16,16 +16,28 @@ def fetch(path, digest):
         '--max-time','30','--retry','1',BASE+path],timeout=70)
     check(hashlib.sha256(raw).hexdigest()==digest,'SHA256 '+path)
     return raw.decode()
+def control(n):
+    for attempt in range(2):
+        try:
+            info=run('amixer','-D','hw:0','cget',"name='"+n+"'")
+            check("name='"+n+"'" in info,n+' 返回名称异常')
+            return info
+        except subprocess.CalledProcessError:
+            if attempt:
+                raise RuntimeError('无法读取 SM8650-MTP 控件 '+n)
+            time.sleep(.2)
+def inspect_controls(hifi):
+    names=set(re.findall("name='([^']+)'",hifi))
+    check(len(names)==26 and set(AMP)<=names,'UCM 控件清单不匹配')
+    for n in sorted(names):
+        info=control(n)
+        if n in AMP:
+            check('min=0,max=360,' in info and 'min=-90.00dB,step=0.25dB' in info,n)
+    return names
 def prepare(dest):
     card=fetch(CARD,'6b0c255b04e51e4e6e9ac2e9eb397138b9f5e732ef95ca08fee60fe49d7a098a')
     hifi=fetch(HIFI,'ed28c16b473cf2a566b213e71556e28ef56cd7f8e9214f8fe4d7258bb6f0bbad')
-    controls=run('amixer','-c','0','controls')
-    names=set(re.findall("name='([^']+)'",hifi))
-    missing=sorted(n for n in names if "name='"+n+"'" not in controls)
-    check(not missing,'缺少控制项 '+str(missing))
-    for n in AMP:
-        info=run('amixer','-c','0','cget',"name='"+n+"'")
-        check('min=0,max=360,' in info and 'min=-90.00dB,step=0.25dB' in info,n)
+    names=inspect_controls(hifi)
     check(hifi.count("Volume' 360")==6,'amp count')
     hifi=hifi.replace("Volume' 360","Volume' 240")
     shutil.copytree(SRC,dest,symlinks=True)

@@ -1,5 +1,5 @@
 """OnePlus caihong Ubuntu 26.04. Run as desktop user, never as root."""
-import hashlib,math,os,select,shutil,struct,subprocess as sp,sys,tempfile,time,wave
+import functools,re,hashlib,math,os,select,shutil,struct,subprocess as sp,sys,tempfile,time,wave
 from pathlib import Path
 
 def run(*args):
@@ -76,7 +76,7 @@ def btcheck():
 def audio():
     import runpy
     p=Path(__file__).with_name('audio.py')
-    need(digest(p.read_bytes())=='1fb94403871c39a29bcbc46f02efea30abb1ffb9ee5a18eeaab215bceb6e1508','audio.py SHA256')
+    need(digest(p.read_bytes())=='5f4d18dbaf27c92d25b8cce472b450b1619a17be9fed72746d47812d21b90f98','audio.py SHA256')
     a=runpy.run_path(str(p))
     drop=Path(os.environ['XDG_RUNTIME_DIR'])/'systemd/user/wireplumber.service.d/95-caihong-trial.conf'
     need(shutil.which('pw-play'),'需要 pw-play，请安装 pipewire-bin')
@@ -85,11 +85,11 @@ def audio():
         sp.run([sys.executable,'-I',str(p)],check=True)
     need(drop.read_text().startswith('# caihong-audio-v1\n'),'配置不匹配')
     sinks=[(str(i),n) for t,i,n in a['nodes']() if t=='Audio/Sink']
-    need(len(sinks)==1 and 'Speaker' in sinks[0][1],'未确认内置 Speaker '+str(sinks))
+    need(len(sinks)==1 and 'speaker' in sinks[0][1].lower(),'未确认内置 Speaker '+str(sinks))
     i,n=sinks[0]
     for name in a['AMP']:
-        info=run('amixer','-c','0','cget',"name='"+name+"'")
-        need(': values=240' in info or ': values=0\n' in info,name+' 未处于预期范围')
+        info=a['control'](name)
+        need(re.search(r'(?m)^\s*: values=(?:240|0)\s*$',info),name+' 未处于预期范围')
     run('wpctl','set-volume',i,'0.30')
     v=run('wpctl','get-volume',i)
     print(n,v,flush=True)
@@ -110,7 +110,7 @@ def audio():
                     if proc.poll() is not None: break
                     for f in sorted(Path('/proc/asound/card0').glob('pcm*p/sub0/status')):
                         print(f.parent.parent.name,' '.join(f.read_text().splitlines()[:2]))
-                    print(run('amixer','-c','0','cget','numid=180').splitlines()[-1],flush=True)
+                    print(a['control']('SECONDARY_TDM_RX_0 Audio Mixer MultiMedia2').splitlines()[-1],flush=True)
                 need(proc.wait(timeout=6)==0,'pw-play failed')
             finally:
                 if proc.poll() is None: proc.kill()
@@ -120,15 +120,32 @@ D='org.gnome.Mutter.DisplayConfig'
 def screen(mode=None):
     op='get-property' if mode is None else 'set-property'
     return run('busctl','--user',op,D,'/org/gnome/Mutter/DisplayConfig',D,'PowerSaveMode',*(() if mode is None else ('i',str(mode))))
+@functools.lru_cache(maxsize=1)
+def session():
+    found=[]
+    for line in run('loginctl','list-sessions','--no-legend','--no-pager').splitlines():
+        fields=line.split()
+        if len(fields)<2 or fields[1]!=str(os.getuid()): continue
+        sid=fields[0]
+        try:
+            raw=run('loginctl','show-session',sid,'-p','User','-p','Active','-p','Type','-p','Remote','-p','Class','-p','Seat')
+        except sp.CalledProcessError:
+            continue
+        props=dict(x.split('=',1) for x in raw.splitlines() if '=' in x)
+        required={'User':str(os.getuid()),'Active':'yes','Type':'wayland','Remote':'no','Class':'user','Seat':'seat0'}
+        if required.items()<=props.items(): found.append(sid)
+    need(len(found)==1,'未找到唯一的本机活动 Wayland 桌面，请发 loginctl list-sessions 结果')
+    print('本机 Wayland 会话',found[0],flush=True)
+    return found[0]
 def prop(key):
-    return run('loginctl','show-session',os.environ['XDG_SESSION_ID'],'-p',key,'--value')
+    return run('loginctl','show-session',session(),'-p',key,'--value')
 def policy():
     need(run('busctl','get-property','org.freedesktop.login1','/org/freedesktop/login1','org.freedesktop.login1.Manager','HandlePowerKey')=='s "ignore"','logind 短按策略异常')
     need(run('gsettings','get','org.gnome.settings-daemon.plugins.power','power-button-action')=="'nothing'",'请先设置 GNOME 电源键为 nothing')
     need(prop('Active')=='yes' and prop('LockedHint')=='no' and screen()=='i 0','当前会话或屏幕状态异常')
     need(run('gsettings','get','org.gnome.desktop.screensaver','lock-enabled')=='true','需启用锁屏')
 def lock():
-    run('loginctl','lock-session',os.environ['XDG_SESSION_ID'])
+    run('loginctl','lock-session',session())
     for _ in range(25):
         if prop('LockedHint')=='yes': return
         time.sleep(.2)
